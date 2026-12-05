@@ -57,8 +57,8 @@ static void LDDecodeOutputCallback(
         _videoLayer = [CALayer layer];
         _videoLayer.contentsGravity = kCAGravityResizeAspect;
         _videoLayer.backgroundColor = NSColor.blackColor.CGColor;
-        _videoLayer.magnificationFilter = kCAFilterTrilinear;
-        _videoLayer.minificationFilter = kCAFilterTrilinear;
+        _videoLayer.magnificationFilter = kCAFilterLinear;
+        _videoLayer.minificationFilter = kCAFilterLinear;
         [self.layer addSublayer:_videoLayer];
 
         _dropOverlay = [NSTextField labelWithString:@"松开鼠标，直接把文件传到远程 Mac（下载/LanDesk Transfers）"];

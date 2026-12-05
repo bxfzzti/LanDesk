@@ -1,7 +1,156 @@
 import AppKit
+import CoreVideo
+import CoreMedia
+
+private func runHostComponentSelfTests(h264OutPath: String) -> Int32 {
+    func assertHost(_ cond: Bool, _ msg: String) {
+        if !cond {
+            fputs("FAIL (HostComponentSelfTest): \(msg)\n", stderr)
+            exit(1)
+        }
+    }
+
+    // 1. Real VideoToolbox H.264 Hardware Encode Test (1280x800 NV12 -> SPS/PPS + IDR + Delta)
+    let encoder = VideoEncoder()
+    var capturedConfig: Data?
+    var capturedFrames: [(data: Data, isKey: Bool)] = []
+    let frameLock = NSLock()
+    let encodeSem = DispatchSemaphore(value: 0)
+
+    encoder.onConfig = { cfg in
+        frameLock.lock()
+        capturedConfig = cfg
+        frameLock.unlock()
+    }
+    encoder.onFrame = { data, isKey, _ in
+        frameLock.lock()
+        capturedFrames.append((data, isKey))
+        let count = capturedFrames.count
+        frameLock.unlock()
+        if count >= 2 {
+            encodeSem.signal()
+        }
+    }
+    encoder.configure(width: 1280, height: 800, fps: 60, bitrateMbps: 25)
+
+    for idx in 0..<3 {
+        var pb: CVPixelBuffer?
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+        ]
+        let st = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            1280,
+            800,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            attrs as CFDictionary,
+            &pb
+        )
+        assertHost(st == kCVReturnSuccess && pb != nil, "create 1280x800 NV12 CVPixelBuffer")
+        if let pixelBuf = pb {
+            CVPixelBufferLockBaseAddress(pixelBuf, [])
+            if let yPlane = CVPixelBufferGetBaseAddressOfPlane(pixelBuf, 0) {
+                let yStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuf, 0)
+                memset(yPlane, Int32(40 + idx * 30), yStride * 800)
+            }
+            if let uvPlane = CVPixelBufferGetBaseAddressOfPlane(pixelBuf, 1) {
+                let uvStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuf, 1)
+                memset(uvPlane, 128, uvStride * 400)
+            }
+            CVPixelBufferUnlockBaseAddress(pixelBuf, [])
+            let pts = CMTime(value: CMTimeValue(idx), timescale: 60)
+            encoder.encode(pixelBuffer: pixelBuf, pts: pts, timestampMs: UInt32(idx * 16))
+        }
+    }
+
+    _ = encodeSem.wait(timeout: .now() + 5.0)
+    encoder.invalidate()
+
+    frameLock.lock()
+    let cfgData = capturedConfig
+    let frames = capturedFrames
+    frameLock.unlock()
+
+    assertHost(cfgData != nil && cfgData!.count >= 10, "VideoEncoder must emit H.264 SPS/PPS config")
+    assertHost(frames.count >= 2 && frames[0].isKey && frames[0].data.count > 100, "VideoEncoder must emit IDR keyframe")
+
+    // Write [4B cfgLen][cfgData][4B idrLen][idrData] so Client LDVideoView decodes real Host output
+    if !h264OutPath.isEmpty, let cfg = cfgData {
+        var blob = Data()
+        var cfgLenBE = UInt32(cfg.count).bigEndian
+        var idrLenBE = UInt32(frames[0].data.count).bigEndian
+        blob.append(Data(bytes: &cfgLenBE, count: 4))
+        blob.append(cfg)
+        blob.append(Data(bytes: &idrLenBE, count: 4))
+        blob.append(frames[0].data)
+        try? blob.write(to: URL(fileURLWithPath: h264OutPath))
+    }
+    print("PASS: Host VideoEncoder real H.264 hardware encode (cfg=\(cfgData!.count)B, idr=\(frames[0].data.count)B)")
+
+    // 2. Real InputInjector Modifier Non-Stick Verification
+    let injector = InputInjector()
+    let cmdMask = UInt64(NSEvent.ModifierFlags.command.rawValue)
+    injector.handleKey(LDKeyPayload(subtype: UInt8(LDKeyDown.rawValue), isRepeat: 0, keyCode: 24, modifiers: cmdMask))
+    injector.handleKey(LDKeyPayload(subtype: UInt8(LDKeyUp.rawValue), isRepeat: 0, keyCode: 24, modifiers: cmdMask))
+    assertHost(!injector.currentModifiers.contains(.maskCommand), "synthetic Cmd key combo must not stick currentModifiers")
+
+    injector.handleKey(LDKeyPayload(subtype: UInt8(LDKeyFlagsChanged.rawValue), isRepeat: 0, keyCode: 55, modifiers: cmdMask))
+    assertHost(injector.currentModifiers.contains(.maskCommand), "LDKeyFlagsChanged must set command modifier")
+    injector.resetState()
+    assertHost(injector.currentModifiers.isEmpty, "resetState must clear all modifiers")
+    print("PASS: Host InputInjector modifier state non-stick verified")
+
+    // 3. Real LanShareServer HTTP endpoints (/ , /update.sh , /LanDeskClient.zip)
+    let share = LanShareServer()
+    guard let started = try? share.startOnPort(0), started.port > 0 else {
+        assertHost(false, "LanShareServer startOnPort(0)")
+        return 1
+    }
+    let httpSem = DispatchSemaphore(value: 0)
+    var indexOK = false
+    var updateScriptOK = false
+    var zipOK = false
+
+    Task {
+        let base = "http://127.0.0.1:\(started.port)"
+        if let u1 = URL(string: "\(base)/"),
+           let (d1, r1) = try? await URLSession.shared.data(from: u1),
+           (r1 as? HTTPURLResponse)?.statusCode == 200,
+           let html = String(data: d1, encoding: .utf8), html.contains("LanDesk Client") {
+            indexOK = true
+        }
+        if let u2 = URL(string: "\(base)/update.sh"),
+           let (d2, r2) = try? await URLSession.shared.data(from: u2),
+           (r2 as? HTTPURLResponse)?.statusCode == 200,
+           let sh = String(data: d2, encoding: .utf8), sh.contains("xattr -cr /Applications/LanDeskClient.app") {
+            updateScriptOK = true
+        }
+        if let u3 = URL(string: "\(base)/LanDeskClient.zip"),
+           let (d3, r3) = try? await URLSession.shared.data(from: u3),
+           (r3 as? HTTPURLResponse)?.statusCode == 200,
+           d3.count > 100_000, d3.prefix(2) == Data([0x50, 0x4B]) {
+            zipOK = true
+        }
+        httpSem.signal()
+    }
+    _ = httpSem.wait(timeout: .now() + 8.0)
+    share.stop()
+    assertHost(indexOK, "LanShareServer GET / returns 200 HTML")
+    assertHost(updateScriptOK, "LanShareServer GET /update.sh returns auto-update script")
+    assertHost(zipOK, "LanShareServer GET /LanDeskClient.zip returns valid PK zip")
+    print("PASS: Host LanShareServer HTTP endpoints (/, /update.sh, /LanDeskClient.zip) verified")
+
+    return 0
+}
 
 let args = CommandLine.arguments
-if args.contains("--selftest") {
+if args.contains("--selftest-components") {
+    var outPath = ""
+    if let idx = args.firstIndex(of: "--h264-out"), idx + 1 < args.count {
+        outPath = args[idx + 1]
+    }
+    exit(runHostComponentSelfTests(h264OutPath: outPath))
+} else if args.contains("--selftest") {
     var testPort: UInt16 = 0
     var testPin = "123456"
     if let idx = args.firstIndex(of: "--port"), idx + 1 < args.count, let p = UInt16(args[idx + 1]) {

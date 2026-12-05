@@ -5,6 +5,7 @@ final class LanShareServer {
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "com.landesk.share.http")
     private(set) var isRunning: Bool = false
+    private(set) var actualPort: UInt16 = UInt16(LD_SHARE_PORT)
 
     private func locateClientZip() -> URL? {
         let fileName = "LanDeskClient-macOS11+-Universal.zip"
@@ -16,25 +17,38 @@ final class LanShareServer {
         let candidates = [
             exeDir.appendingPathComponent(fileName),
             exeDir.deletingLastPathComponent().appendingPathComponent("Resources/\(fileName)"),
-            URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("dist/\(fileName)")
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("dist/\(fileName)"),
+            exeDir.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("dist/\(fileName)")
         ]
         return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     @discardableResult
     func start() throws -> String {
+        let (_, url) = try startOnPort(UInt16(LD_SHARE_PORT))
+        return url
+    }
+
+    func startOnPort(_ portVal: UInt16) throws -> (port: UInt16, url: String) {
         stop()
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
-        let port = NWEndpoint.Port(rawValue: UInt16(LD_SHARE_PORT)) ?? 47891
-        let l = try NWListener(using: params, on: port)
+        let nwPort: NWEndpoint.Port = (portVal == 0) ? .any : (NWEndpoint.Port(rawValue: portVal) ?? 47891)
+        let l = try NWListener(using: params, on: nwPort)
+
+        let readySem = DispatchSemaphore(value: 0)
+        var resolvedPort: UInt16 = portVal
 
         l.stateUpdateHandler = { [weak self] st in
             switch st {
             case .ready:
+                resolvedPort = l.port?.rawValue ?? portVal
+                self?.actualPort = resolvedPort
                 self?.isRunning = true
+                readySem.signal()
             case .failed, .cancelled:
                 self?.isRunning = false
+                readySem.signal()
             default:
                 break
             }
@@ -44,10 +58,10 @@ final class LanShareServer {
         }
         l.start(queue: queue)
         listener = l
-        isRunning = true
+        _ = readySem.wait(timeout: .now() + 2.0)
 
         let ip = HostConfig.localIPv4Addresses().first ?? "127.0.0.1"
-        return "http://\(ip):\(LD_SHARE_PORT)"
+        return (resolvedPort, "http://\(ip):\(resolvedPort)")
     }
 
     func stop() {
@@ -68,14 +82,49 @@ final class LanShareServer {
             let parts = firstLine.split(separator: " ")
             let path = parts.count >= 2 ? String(parts[1]) : "/"
 
+            var hostHeader = ""
+            for line in reqText.components(separatedBy: "\r\n") {
+                if line.lowercased().hasPrefix("host:") {
+                    hostHeader = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                    break
+                }
+            }
+            if hostHeader.isEmpty {
+                let ip = HostConfig.localIPv4Addresses().first ?? "127.0.0.1"
+                hostHeader = "\(ip):\(self.actualPort)"
+            }
+
             if path == "/LanDeskClient.zip" || path == "/LanDeskClient-macOS11+-Universal.zip" {
                 self.sendZipResponse(conn)
+            } else if path == "/update.sh" {
+                self.sendUpdateScriptResponse(conn, hostHeader: hostHeader)
             } else if path == "/" || path == "/index.html" {
-                self.sendIndexResponse(conn)
+                self.sendIndexResponse(conn, hostHeader: hostHeader)
             } else {
                 self.sendPlainResponse(conn, status: "404 Not Found", body: "Not Found")
             }
         }
+    }
+
+    private func sendUpdateScriptResponse(_ conn: NWConnection, hostHeader: String) {
+        let baseURL = "http://\(hostHeader)"
+        let script = """
+        #!/bin/bash
+        set -euo pipefail
+        echo "正在从 \(baseURL) 下载最新版 LanDeskClient..."
+        TMP_DIR="$(mktemp -d)"
+        trap 'rm -rf "$TMP_DIR"' EXIT
+        curl -fSL "\(baseURL)/LanDeskClient.zip" -o "$TMP_DIR/LanDeskClient.zip"
+        ditto -xk "$TMP_DIR/LanDeskClient.zip" "$TMP_DIR"
+        pkill -TERM -x LanDeskClient 2>/dev/null || true
+        sleep 0.5
+        rm -rf /Applications/LanDeskClient.app
+        cp -R "$TMP_DIR/LanDeskClient.app" /Applications/LanDeskClient.app
+        xattr -cr /Applications/LanDeskClient.app
+        echo "✓ 已更新 /Applications/LanDeskClient.app，正在启动..."
+        open /Applications/LanDeskClient.app
+        """
+        sendPlainResponse(conn, status: "200 OK", contentType: "text/plain; charset=utf-8", body: script)
     }
 
     private func sendZipResponse(_ conn: NWConnection) {
@@ -99,7 +148,7 @@ final class LanShareServer {
         })
     }
 
-    private func sendIndexResponse(_ conn: NWConnection) {
+    private func sendIndexResponse(_ conn: NWConnection, hostHeader: String) {
         let hostName = ProcessInfo.processInfo.hostName
             .replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
@@ -114,6 +163,7 @@ final class LanShareServer {
             sizeMB = "未内置离线包（请访问 desk.dayai.vip）"
         }
         let pin = HostConfig.shared.pin
+        let oneLine = "curl -fsSL http://\(hostHeader)/update.sh | bash"
         let html = """
         <!doctype html>
         <html lang="zh-CN">
@@ -123,14 +173,14 @@ final class LanShareServer {
           <title>下载 LanDesk Client · \(hostName)</title>
           <style>
             body{margin:0;background:#f5f5f7;color:#1d1d1f;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px;}
-            .card{max-width:520px;width:100%;background:#fff;border-radius:20px;padding:34px 32px;box-shadow:0 16px 48px rgba(0,0,0,.08);}
+            .card{max-width:540px;width:100%;background:#fff;border-radius:20px;padding:34px 32px;box-shadow:0 16px 48px rgba(0,0,0,.08);}
             .badge{display:inline-block;padding:4px 10px;border-radius:99px;background:#eef5ff;color:#0071e3;font-size:12px;font-weight:600;}
             h1{margin:14px 0 8px;font-size:26px;letter-spacing:-0.02em;}
             p{color:#6e6e73;font-size:14px;line-height:1.6;}
             .btn{display:block;text-align:center;margin:22px 0 16px;padding:14px 20px;border-radius:12px;background:#0071e3;color:#fff;text-decoration:none;font-weight:600;font-size:15px;}
             .btn:hover{background:#0077ed;}
             .meta{background:#f5f5f7;border-radius:12px;padding:14px 16px;font-size:13px;line-height:1.7;color:#3a3a3c;}
-            code{display:block;margin-top:8px;padding:10px 12px;background:#1d1d1f;color:#f5f5f7;border-radius:8px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;overflow-x:auto;}
+            code{display:block;margin-top:8px;padding:10px 12px;background:#1d1d1f;color:#86efac;border-radius:8px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;overflow-x:auto;}
           </style>
         </head>
         <body>
@@ -140,9 +190,8 @@ final class LanShareServer {
             <p>来自被控端 <strong>\(hostName)</strong> · Universal（同时兼容 Intel 老款 Mac 与 Apple Silicon）。</p>
             <a class="btn" href="/LanDeskClient.zip">立即下载客户端（\(sizeMB)）</a>
             <div class="meta">
-              <div><strong>当前主机配对码：</strong><code>\(pin)</code></div>
-              <div style="margin-top:10px;">下载解压后将 <strong>LanDeskClient.app</strong> 拖入「应用程序」。首次打开若提示无法验证开发者，请右键 → 打开，或在终端执行：</div>
-              <code>xattr -cr /Applications/LanDeskClient.app</code>
+              <div><strong>主控端终端一键自动安装 / 升级（推荐，免手动解压与修复）：</strong><code>\(oneLine)</code></div>
+              <div style="margin-top:12px;"><strong>当前主机配对码：</strong><code>\(pin)</code></div>
             </div>
           </div>
         </body>
@@ -157,9 +206,9 @@ final class LanShareServer {
         })
     }
 
-    private func sendPlainResponse(_ conn: NWConnection, status: String, body: String) {
+    private func sendPlainResponse(_ conn: NWConnection, status: String, contentType: String = "text/plain; charset=utf-8", body: String) {
         let data = Data(body.utf8)
-        let header = "HTTP/1.1 \(status)\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(data.count)\r\nConnection: close\r\n\r\n"
+        let header = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(data.count)\r\nConnection: close\r\n\r\n"
         var payload = Data(header.utf8)
         payload.append(data)
         conn.send(content: payload, completion: .contentProcessed { _ in

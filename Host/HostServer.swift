@@ -38,6 +38,7 @@ final class HostServer {
     private let selfTestMode: Bool
     private let overridePin: String?
     private let overridePort: UInt16?
+    private var selfTestTrustTokens: [String: String] = [:]
     private var preferredClientPixelWidth: Int = 0
     private var preferredClientPixelHeight: Int = 0
     private var selectedDisplayID: CGDirectDisplayID = 0
@@ -278,6 +279,7 @@ final class HostServer {
         status.activeFps = 0
         status.activeMbps = 0
         fileReceiver.cancelAll()
+        injector.resetState()
         releaseSleepAssertion()
         if !selfTestMode {
             Task {
@@ -367,9 +369,14 @@ final class HostServer {
         let trustThisDevice = obj["trustThisDevice"] as? Bool ?? false
         let expectedPin = overridePin ?? config.pin
 
-        if !selfTestMode && !clientId.isEmpty && !trustToken.isEmpty && config.isTrusted(clientId: clientId, token: trustToken) {
-            completeAuthentication(sess: sess, clientName: clientName, helloObj: obj, issuedTrustToken: nil)
-            return
+        if !clientId.isEmpty && !trustToken.isEmpty {
+            let trusted = selfTestMode
+                ? (selfTestTrustTokens[clientId] == trustToken)
+                : config.isTrusted(clientId: clientId, token: trustToken)
+            if trusted {
+                completeAuthentication(sess: sess, clientName: clientName, helloObj: obj, issuedTrustToken: nil)
+                return
+            }
         }
 
         if !selfTestMode && !config.requirePin {
@@ -379,8 +386,14 @@ final class HostServer {
 
         if clientPin == expectedPin {
             var newToken: String? = nil
-            if !selfTestMode && trustThisDevice && !clientId.isEmpty {
-                newToken = config.addTrustedClient(id: clientId, name: clientName)
+            if trustThisDevice && !clientId.isEmpty {
+                if selfTestMode {
+                    let tok = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+                    selfTestTrustTokens[clientId] = tok
+                    newToken = tok
+                } else {
+                    newToken = config.addTrustedClient(id: clientId, name: clientName)
+                }
             }
             completeAuthentication(sess: sess, clientName: clientName, helloObj: obj, issuedTrustToken: newToken)
             return
@@ -476,7 +489,16 @@ final class HostServer {
         status.clientName = clientName
 
         if selfTestMode {
-            sendWelcome(sess: sess, ok: true, error: nil, screenW: 2880, screenH: 1800, scale: 2.0)
+            sendWelcome(
+                sess: sess,
+                ok: true,
+                error: nil,
+                screenW: 2880,
+                screenH: 1800,
+                scale: 2.0,
+                trustToken: pendingIssuedTrustToken
+            )
+            pendingIssuedTrustToken = nil
             return
         }
 

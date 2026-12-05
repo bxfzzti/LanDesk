@@ -3,8 +3,13 @@ import CoreGraphics
 
 final class InputInjector {
     var activeDisplayID: CGDirectDisplayID = CGMainDisplayID()
-    private var currentModifiers: CGEventFlags = []
+    private(set) var currentModifiers: CGEventFlags = []
     private var lastCursorPoint: CGPoint?
+
+    func resetState() {
+        currentModifiers = []
+        lastCursorPoint = nil
+    }
 
     private let allowedModifierMask: UInt64 = (
         CGEventFlags.maskAlphaShift.rawValue |
@@ -143,7 +148,6 @@ final class InputInjector {
     func handleKey(_ payload: LDKeyPayload) {
         let subtype = LDKeySubtype(rawValue: UInt32(payload.subtype))
         let flags = cleanFlags(payload.modifiers)
-        currentModifiers = flags
         let keyCode = CGKeyCode(payload.keyCode)
 
         switch subtype {
@@ -161,6 +165,8 @@ final class InputInjector {
                 ev.post(tap: .cghidEventTap)
             }
         case LDKeyFlagsChanged:
+            // Only physical FlagsChanged updates persistent modifier state; synthetic Cmd combos leave it intact.
+            currentModifiers = flags
             if let ev = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) {
                 ev.type = .flagsChanged
                 ev.flags = flags

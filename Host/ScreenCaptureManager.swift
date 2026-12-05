@@ -19,11 +19,14 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else {
             return []
         }
-        var screenNames: [CGDirectDisplayID: String] = [:]
-        for scr in NSScreen.screens {
-            if let num = scr.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
-                screenNames[CGDirectDisplayID(num.uint32Value)] = scr.localizedName
+        let screenNames: [CGDirectDisplayID: String] = await MainActor.run {
+            var map: [CGDirectDisplayID: String] = [:]
+            for scr in NSScreen.screens {
+                if let num = scr.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                    map[CGDirectDisplayID(num.uint32Value)] = scr.localizedName
+                }
             }
+            return map
         }
         let mainID = CGMainDisplayID()
         var seen: Set<CGDirectDisplayID> = []

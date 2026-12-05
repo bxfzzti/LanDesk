@@ -342,8 +342,15 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 }
 
 - (void)sendPacketType:(uint8_t)type flags:(uint8_t)flags payload:(nullable NSData *)payload tsMs:(uint32_t)tsMs {
+    [self sendPacketType:type flags:flags payload:payload tsMs:tsMs completion:nil];
+}
+
+- (void)sendPacketType:(uint8_t)type flags:(uint8_t)flags payload:(nullable NSData *)payload tsMs:(uint32_t)tsMs completion:(nullable void (^)(void))completionBlock {
     nw_connection_t conn = self.connection;
-    if (!conn) return;
+    if (!conn) {
+        if (completionBlock) completionBlock();
+        return;
+    }
     uint32_t len = (uint32_t)payload.length;
     NSMutableData *packet = [NSMutableData dataWithLength:LD_HEADER_SIZE + len];
     uint8_t *bytes = (uint8_t *)packet.mutableBytes;
@@ -354,9 +361,7 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 
     dispatch_data_t ddata = dispatch_data_create(packet.bytes, packet.length, self.netQueue, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
     nw_connection_send(conn, ddata, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, true, ^(nw_error_t error) {
-        if (error) {
-            // Connection state handler handles teardown cleanly
-        }
+        if (completionBlock) completionBlock();
     });
 }
 
@@ -652,9 +657,15 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
             [self sendPacketType:LDMsgFileBegin flags:0 payload:beginJson tsMs:0];
         });
 
+        dispatch_semaphore_t inflight = dispatch_semaphore_create(16);
         uint64_t sent = 0;
+        BOOL aborted = NO;
         while (true) {
             @autoreleasepool {
+                if (!self.isAuthenticated) {
+                    aborted = YES;
+                    break;
+                }
                 NSData *chunk = [fh readDataOfLength:65536];
                 if (chunk.length == 0) break;
 
@@ -664,8 +675,11 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
                 [payload appendData:tidData];
                 [payload appendData:chunk];
 
+                dispatch_semaphore_wait(inflight, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
                 dispatch_sync(self.netQueue, ^{
-                    [self sendPacketType:LDMsgFileChunk flags:0 payload:payload tsMs:0];
+                    [self sendPacketType:LDMsgFileChunk flags:0 payload:payload tsMs:0 completion:^{
+                        dispatch_semaphore_signal(inflight);
+                    }];
                 });
 
                 sent += chunk.length;
@@ -681,6 +695,7 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
         if (tempZipURL) {
             [fm removeItemAtURL:tempZipURL error:nil];
         }
+        if (aborted) return;
 
         dispatch_sync(self.netQueue, ^{
             NSDictionary *endObj = @{ @"id": tid };

@@ -186,6 +186,11 @@ final class HostPopoverController: NSViewController {
         stack.addArrangedSubview(footRow)
         footRow.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -32).isActive = true
 
+        root.layoutSubtreeIfNeeded()
+        let fittedH = max(560, ceil(stack.fittingSize.height))
+        self.preferredContentSize = NSSize(width: 372, height: fittedH)
+        root.frame = NSRect(x: 0, y: 0, width: 372, height: fittedH)
+
         refreshUI()
     }
 
@@ -299,8 +304,9 @@ final class HostPopoverController: NSViewController {
             do {
                 let url = try shareServer.start()
                 activeShareURL = url
-                shareStatusLabel.stringValue = "局域网打开：\(url)"
+                shareStatusLabel.stringValue = "打开 \(url) 或终端执行升级命令（点右侧复制）"
                 shareStatusLabel.textColor = .systemBlue
+                copyShareURLBtn.title = "复制升级命令"
                 copyShareURLBtn.isHidden = false
             } catch {
                 shareSwitch.state = .off
@@ -311,7 +317,7 @@ final class HostPopoverController: NSViewController {
         } else {
             shareServer.stop()
             activeShareURL = ""
-            shareStatusLabel.stringValue = "关闭（开启后可供同 Wi-Fi 的 Mac 浏览器直接下载 Client）"
+            shareStatusLabel.stringValue = "关闭（开启后可供同 Wi-Fi 的 Mac 浏览器下载或一键升级 Client）"
             shareStatusLabel.textColor = .secondaryLabelColor
             copyShareURLBtn.isHidden = true
         }
@@ -321,7 +327,7 @@ final class HostPopoverController: NSViewController {
         guard !activeShareURL.isEmpty else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.setString(activeShareURL, forType: .string)
+        pb.setString("curl -fsSL \(activeShareURL)/update.sh | bash", forType: .string)
     }
 
     @objc private func requestScreenPerm() {

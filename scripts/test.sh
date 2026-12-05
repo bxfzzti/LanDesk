@@ -39,11 +39,19 @@ echo "Codesign strict verification PASSED"
 hdiutil verify "$DIST_DIR/LanDesk-v2.0.0-macOS.dmg"
 echo "DMG integrity verification PASSED"
 
-echo "=== 4. Compiling & Running Encrypted TLS 1.2 PSK Loopback + Trackpad Suite ==="
+echo "=== 4. Running Host Component Self-Tests (VideoToolbox H.264, InputInjector, LanShareServer) ==="
+H264_BLOB="$BUILD_DIR/selftest_h264.bin"
+rm -f "$H264_BLOB"
+"$HOST_BIN" --selftest-components --h264-out "$H264_BLOB"
+
+echo "=== 5. Compiling & Running Full E2E Client + TLS 1.2 PSK Loopback Suite ==="
 clang -fobjc-arc -O2 -Wall -Wno-unused-parameter -isysroot "$SDK" -arch arm64 -mmacosx-version-min=11.0 \
-  "$ROOT_DIR/Tests/LoopbackTest.m" "$ROOT_DIR/Client/LDNetworkClient.m" "$ROOT_DIR/Client/LDVideoView.m" \
-  -framework Cocoa -framework Network -framework Security -framework VideoToolbox \
-  -framework CoreMedia -framework CoreVideo -framework IOSurface -framework QuartzCore \
+  "$ROOT_DIR/Tests/LoopbackTest.m" \
+  "$ROOT_DIR/Client/LDNetworkClient.m" \
+  "$ROOT_DIR/Client/LDVideoView.m" \
+  "$ROOT_DIR/Client/LDAudioPlayer.m" \
+  -framework Cocoa -framework Network -framework Security -framework AVFoundation \
+  -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface -framework QuartzCore \
   -o "$BUILD_DIR/LoopbackTest"
 
 TEST_PIN="592831"
@@ -70,6 +78,7 @@ if [ -z "$PORT" ]; then
 fi
 
 echo "LanDeskHost --selftest (TLS 1.2 PSK) listening on port $PORT"
-"$BUILD_DIR/LoopbackTest" "$PORT" "$TEST_PIN"
+"$BUILD_DIR/LoopbackTest" "$PORT" "$TEST_PIN" "$H264_BLOB"
+rm -f "$H264_BLOB"
 
 echo "=== ALL VERIFICATION CHECKS PASSED ==="

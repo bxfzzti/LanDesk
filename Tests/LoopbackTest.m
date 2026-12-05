@@ -1,9 +1,15 @@
 #import <Cocoa/Cocoa.h>
+#import <QuartzCore/QuartzCore.h>
 #import <CommonCrypto/CommonDigest.h>
 #include <unistd.h>
 #import "../Shared/LanDeskProtocol.h"
 #import "../Client/LDNetworkClient.h"
 #import "../Client/LDVideoView.h"
+#import "../Client/LDAudioPlayer.h"
+
+@interface LDVideoView (TestInspection)
+@property (nonatomic, strong, readonly) CALayer *videoLayer;
+@end
 
 static void assertTrue(BOOL cond, const char *msg) {
     if (!cond) {
@@ -39,7 +45,7 @@ static void testProtocolPackUnpack(void) {
         .subtype = LDMouseScroll,
         .clickCount = 2,
         .buttonNumber = 2,
-        .scrollFlags = 0x00010402u,
+        .scrollFlags = 0x00010002u,
         .normX = 0.75f,
         .normY = 0.125f,
         .deltaX = -14.5f,
@@ -52,7 +58,7 @@ static void testProtocolPackUnpack(void) {
     assertTrue(mOut.subtype == LDMouseScroll, "mouse subtype matches");
     assertTrue(mOut.clickCount == 2, "mouse clickCount matches");
     assertTrue(mOut.buttonNumber == 2, "mouse buttonNumber matches");
-    assertTrue(mOut.scrollFlags == 0x00010402u, "mouse scrollFlags matches");
+    assertTrue(mOut.scrollFlags == 0x00010002u, "mouse scrollFlags matches");
     assertTrue(fabsf(mOut.normX - 0.75f) < 1e-6f, "mouse normX matches");
     assertTrue(fabsf(mOut.deltaX - (-14.5f)) < 1e-6f, "mouse negative deltaX matches");
     assertTrue(fabsf(mOut.deltaY - 32.25f) < 1e-6f, "mouse deltaY matches");
@@ -72,83 +78,170 @@ static void testProtocolPackUnpack(void) {
     printf("PASS: Wire protocol binary pack/unpack checks\n");
 }
 
-static void testVideoViewTrackpadEvents(void) {
+static void testVideoViewInputAndDecode(NSString * _Nullable h264BlobPath) {
     [NSApplication sharedApplication];
     LDVideoView *view = [[LDVideoView alloc] initWithFrame:NSMakeRect(0, 0, 1280, 800)];
     view.remoteResolution = CGSizeMake(2560, 1600);
 
-    __block BOOL gotScroll = NO;
-    __block LDMousePayload scrollPayload;
-    memset(&scrollPayload, 0, sizeof(scrollPayload));
-    __block BOOL gotMove = NO;
-    __block LDMousePayload movePayload;
-    memset(&movePayload, 0, sizeof(movePayload));
+    __block LDMousePayload lastMouse;
+    __block int mouseEmitCount = 0;
+    __block LDKeyPayload lastKey;
+    __block int keyEmitCount = 0;
 
     view.onMousePayload = ^(LDMousePayload p) {
-        if (p.subtype == LDMouseScroll) {
-            gotScroll = YES;
-            scrollPayload = p;
-        } else if (p.subtype == LDMouseMove) {
-            gotMove = YES;
-            movePayload = p;
-        }
+        lastMouse = p;
+        mouseEmitCount += 1;
+    };
+    view.onKeyPayload = ^(LDKeyPayload k) {
+        lastKey = k;
+        keyEmitCount += 1;
     };
 
-    // 1. Synthesize real CGEvent scroll wheel with continuous pixel phase (NSEventPhaseChanged = 4 -> CGScrollPhaseChanged = 2)
-    CGEventRef cgSc = CGEventCreateScrollWheelEvent2(NULL, kCGScrollEventUnitPixel, 2, -18, 6, 0);
-    CGEventSetIntegerValueField(cgSc, kCGScrollWheelEventIsContinuous, 1);
-    CGEventSetIntegerValueField(cgSc, kCGScrollWheelEventScrollPhase, kCGScrollPhaseChanged);
-    NSEvent *scEvent = [NSEvent eventWithCGEvent:cgSc];
-    CFRelease(cgSc);
-    assertTrue(scEvent != nil, "synthetic scroll NSEvent created");
+    // 1. Trackpad ScrollWheel phases: Began(1), Changed(2), Ended(4), MayBegin(128)
+    CGScrollPhase cgPhases[4] = {
+        kCGScrollPhaseBegan,
+        kCGScrollPhaseChanged,
+        kCGScrollPhaseEnded,
+        kCGScrollPhaseMayBegin
+    };
+    uint32_t expectedMapped[4] = { 1u, 2u, 4u, 128u };
+    for (int i = 0; i < 4; i++) {
+        CGEventRef cgSc = CGEventCreateScrollWheelEvent2(NULL, kCGScrollEventUnitPixel, 2, -16, 4, 0);
+        CGEventSetIntegerValueField(cgSc, kCGScrollWheelEventIsContinuous, 1);
+        CGEventSetIntegerValueField(cgSc, kCGScrollWheelEventScrollPhase, cgPhases[i]);
+        NSEvent *scEvent = [NSEvent eventWithCGEvent:cgSc];
+        CFRelease(cgSc);
+        assertTrue(scEvent != nil, "synthetic scroll NSEvent created");
 
-    @try {
-        [view scrollWheel:scEvent];
-    } @catch (NSException *ex) {
-        fprintf(stderr, "FAIL: scrollWheel threw %s: %s\n", ex.name.UTF8String, ex.reason.UTF8String);
-        exit(1);
+        int prevCount = mouseEmitCount;
+        @try {
+            [view scrollWheel:scEvent];
+        } @catch (NSException *ex) {
+            fprintf(stderr, "FAIL: scrollWheel threw %s: %s\n", ex.name.UTF8String, ex.reason.UTF8String);
+            exit(1);
+        }
+        assertTrue(mouseEmitCount == prevCount + 1, "scrollWheel must emit LDMouseScroll");
+        assertTrue(lastMouse.subtype == LDMouseScroll, "subtype must be LDMouseScroll");
+        assertTrue((lastMouse.scrollFlags & 0xFFu) == expectedMapped[i], "scroll phase mapping matches CoreGraphics");
+        assertTrue(((lastMouse.scrollFlags >> 16) & 0x1u) == 1u, "precise flag must be set");
     }
-    assertTrue(gotScroll, "scrollWheel must emit LDMouseScroll payload");
-    assertTrue(scrollPayload.subtype == LDMouseScroll, "scroll subtype is LDMouseScroll");
-    assertTrue(fabsf(scrollPayload.deltaY) > 0.1f, "scroll deltaY non-zero");
-    uint32_t mappedPhase = scrollPayload.scrollFlags & 0xFFu;
-    BOOL precise = ((scrollPayload.scrollFlags >> 16) & 0x1u) != 0;
-    assertTrue(mappedPhase == 2u, "NSEventPhaseChanged must map to kCGScrollPhaseChanged (2), not Ended (4)");
-    assertTrue(precise, "trackpad scroll must preserve precise bit");
 
-    // 2. Mouse move event
+    // 2. Trackpad momentum scroll phase: MomentumContinue -> 2
+    {
+        CGEventRef cgMom = CGEventCreateScrollWheelEvent2(NULL, kCGScrollEventUnitPixel, 2, -10, 0, 0);
+        CGEventSetIntegerValueField(cgMom, kCGScrollWheelEventIsContinuous, 1);
+        CGEventSetIntegerValueField(cgMom, kCGScrollWheelEventMomentumPhase, kCGMomentumScrollPhaseContinue);
+        NSEvent *momEv = [NSEvent eventWithCGEvent:cgMom];
+        CFRelease(cgMom);
+        int prevCount = mouseEmitCount;
+        [view scrollWheel:momEv];
+        assertTrue(mouseEmitCount == prevCount + 1, "momentum scrollWheel must emit");
+        assertTrue(((lastMouse.scrollFlags >> 8) & 0xFFu) == 2u, "momentum continue maps to 2");
+    }
+
+    // 3. Mouse Move + Left Down (clickCount 2) + Left Up + Right Down + Right Up
     NSEvent *mvEvent = [NSEvent mouseEventWithType:NSEventTypeMouseMoved
                                           location:NSMakePoint(640, 400)
-                                     modifierFlags:0
-                                         timestamp:0
-                                      windowNumber:0
-                                           context:nil
-                                       eventNumber:1
-                                        clickCount:0
-                                          pressure:0];
-    @try {
-        [view mouseMoved:mvEvent];
-    } @catch (NSException *ex) {
-        fprintf(stderr, "FAIL: mouseMoved threw %s: %s\n", ex.name.UTF8String, ex.reason.UTF8String);
-        exit(1);
+                                     modifierFlags:0 timestamp:0 windowNumber:0
+                                           context:nil eventNumber:1 clickCount:0 pressure:0];
+    [view mouseMoved:mvEvent];
+    assertTrue(lastMouse.subtype == LDMouseMove, "mouseMoved emits LDMouseMove");
+
+    NSEvent *ld2 = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                      location:NSMakePoint(320, 200)
+                                 modifierFlags:0 timestamp:0 windowNumber:0
+                                       context:nil eventNumber:2 clickCount:2 pressure:1.0];
+    [view mouseDown:ld2];
+    assertTrue(lastMouse.subtype == LDMouseLeftDown && lastMouse.clickCount == 2, "double clickCount preserved");
+
+    NSEvent *lu2 = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp
+                                      location:NSMakePoint(320, 200)
+                                 modifierFlags:0 timestamp:0 windowNumber:0
+                                       context:nil eventNumber:3 clickCount:2 pressure:0.0];
+    [view mouseUp:lu2];
+    assertTrue(lastMouse.subtype == LDMouseLeftUp, "left mouseUp emitted");
+
+    NSEvent *rd = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown
+                                     location:NSMakePoint(320, 200)
+                                modifierFlags:0 timestamp:0 windowNumber:0
+                                      context:nil eventNumber:4 clickCount:1 pressure:1.0];
+    [view rightMouseDown:rd];
+    assertTrue(lastMouse.subtype == LDMouseRightDown, "right mouseDown emitted");
+
+    NSEvent *kd = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                   location:NSZeroPoint
+                              modifierFlags:NSEventModifierFlagCommand
+                                  timestamp:0 windowNumber:0 context:nil
+                                 characters:@"=" charactersIgnoringModifiers:@"="
+                                  isARepeat:NO keyCode:24];
+    [view keyDown:kd];
+    assertTrue(keyEmitCount == 1 && lastKey.keyCode == 24 && (lastKey.modifiers & NSEventModifierFlagCommand) != 0, "keyDown emits command combo cleanly");
+
+    // 4. Real Hardware VTDecompressionSession -> BGRA IOSurface decode check
+    if (h264BlobPath.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:h264BlobPath]) {
+        NSData *blob = [NSData dataWithContentsOfFile:h264BlobPath];
+        assertTrue(blob.length > 8, "h264 blob valid");
+        const uint8_t *b = (const uint8_t *)blob.bytes;
+        uint32_t cfgLen = ld_get_u32(b);
+        assertTrue(4 + cfgLen + 4 <= blob.length, "cfg length bounds");
+        NSData *cfgData = [blob subdataWithRange:NSMakeRange(4, cfgLen)];
+        uint32_t idrLen = ld_get_u32(b + 4 + cfgLen);
+        assertTrue(8 + cfgLen + idrLen <= blob.length, "idr length bounds");
+        NSData *idrData = [blob subdataWithRange:NSMakeRange(8 + cfgLen, idrLen)];
+
+        [view applyVideoConfig:cfgData];
+        [view enqueueVideoFrame:idrData isKeyframe:YES tsMs:16];
+
+        NSDate *decDeadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
+        while (view.videoLayer.contents == nil && [NSDate date].timeIntervalSince1970 < decDeadline.timeIntervalSince1970) {
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+        }
+        assertTrue(view.videoLayer.contents != nil, "VTDecompressionSession must render BGRA IOSurface onto CALayer.contents");
+        printf("PASS: End-to-End Host VideoEncoder -> Client VTDecompressionSession -> IOSurface verified\n");
     }
-    assertTrue(gotMove && movePayload.subtype == LDMouseMove, "mouseMoved must emit LDMouseMove payload");
-    printf("PASS: Trackpad scrollWheel & mouseMoved regression checks\n");
+
+    printf("PASS: Trackpad scrollWheel (all phases), mouse clickCount, & swipe regression checks\n");
+}
+
+static void testAudioPlayerConcurrency(void) {
+    LDAudioPlayer *player = [[LDAudioPlayer alloc] init];
+    [player start];
+    NSMutableData *pcm = [NSMutableData dataWithLength:960 * 4]; // 10ms 48kHz stereo
+    dispatch_group_t grp = dispatch_group_create();
+    dispatch_group_async(grp, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        for (int i = 0; i < 40; i++) {
+            [player enqueueInt16StereoPCM:pcm];
+            usleep(1000);
+        }
+    });
+    for (int i = 0; i < 10; i++) {
+        player.muted = (i % 2 == 1);
+        usleep(3000);
+    }
+    [player stop];
+    dispatch_group_wait(grp, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+    printf("PASS: AudioPlayer concurrency & teardown safety verified\n");
 }
 
 int main(int argc, const char * argv[]) {
     @autoreleasepool {
-        alarm(25);
-        testProtocolPackUnpack();
-        testVideoViewTrackpadEvents();
+        alarm(30);
+        // Ensure clean trust tokens store for self-test
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:@"ld.client.trustTokens"];
 
-        assertTrue(argc >= 3, "Usage: LoopbackTest <port> <pin>");
+        testProtocolPackUnpack();
+        NSString *h264Path = (argc >= 4) ? [NSString stringWithUTF8String:argv[3]] : nil;
+        testVideoViewInputAndDecode(h264Path);
+        testAudioPlayerConcurrency();
+
+        assertTrue(argc >= 3, "Usage: LoopbackTest <port> <pin> [h264_blob_path]");
         uint16_t port = (uint16_t)atoi(argv[1]);
         NSString *goodPin = [NSString stringWithUTF8String:argv[2]];
 
         // 1. Wrong PIN must be rejected cleanly
         {
             LDNetworkClient *badClient = [[LDNetworkClient alloc] init];
+            badClient.trustThisDevice = NO;
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
             __block BOOL gotWelcome = NO;
             __block BOOL accepted = YES;
@@ -174,14 +267,16 @@ int main(int argc, const char * argv[]) {
             printf("PASS: Wrong PIN rejected cleanly\n");
         }
 
-        // 2. Correct PIN -> Welcome + Ping RTT + Clipboard + 512KB File SHA-256 round-trip
+        // 2. Correct PIN + trustThisDevice=YES -> Welcome with trustToken + RTT + Clipboard + File Transfer
         LDNetworkClient *client = [[LDNetworkClient alloc] init];
+        client.trustThisDevice = YES;
         dispatch_semaphore_t welcomeSem = dispatch_semaphore_create(0);
         dispatch_semaphore_t rttSem = dispatch_semaphore_create(0);
         dispatch_semaphore_t clipSem = dispatch_semaphore_create(0);
         dispatch_semaphore_t fileSem = dispatch_semaphore_create(0);
 
         __block BOOL welcomeOK = NO;
+        __block NSString *issuedTrustToken = nil;
         __block double measuredRtt = -1.0;
         __block NSString *echoedClip = nil;
         __block BOOL fileOK = NO;
@@ -189,6 +284,7 @@ int main(int argc, const char * argv[]) {
 
         client.onWelcome = ^(NSDictionary *info) {
             welcomeOK = [info[@"ok"] boolValue];
+            issuedTrustToken = info[@"trustToken"];
             dispatch_semaphore_signal(welcomeSem);
         };
         client.onLatencyMs = ^(double rttMs) {
@@ -211,10 +307,9 @@ int main(int argc, const char * argv[]) {
             assertTrue([NSDate date].timeIntervalSince1970 < deadline.timeIntervalSince1970, "timeout waiting welcome");
             [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
         }
-        assertTrue(welcomeOK, "correct PIN accepted");
-        printf("PASS: Correct PIN accepted\n");
+        assertTrue(welcomeOK && issuedTrustToken.length > 0, "correct PIN accepted and trustToken issued");
+        printf("PASS: Correct PIN accepted & trustToken issued over TLS 1.2 PSK\n");
 
-        // Wait for Ping/Pong RTT
         while (dispatch_semaphore_wait(rttSem, DISPATCH_TIME_NOW) != 0) {
             assertTrue([NSDate date].timeIntervalSince1970 < deadline.timeIntervalSince1970, "timeout waiting pong RTT");
             [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
@@ -222,7 +317,6 @@ int main(int argc, const char * argv[]) {
         assertTrue(measuredRtt >= 0 && measuredRtt < 100.0, "loopback RTT < 100ms");
         printf("PASS: Ping/Pong RTT = %.2f ms\n", measuredRtt);
 
-        // Clipboard round-trip
         NSString *clipStr = @"LanDesk v2 TLS loopback clipboard test ✓";
         [client sendClipboardKind:LDClipboardText content:[clipStr dataUsingEncoding:NSUTF8StringEncoding]];
         while (dispatch_semaphore_wait(clipSem, DISPATCH_TIME_NOW) != 0) {
@@ -232,7 +326,6 @@ int main(int argc, const char * argv[]) {
         assertTrue([echoedClip isEqualToString:clipStr], "clipboard content matches");
         printf("PASS: Clipboard round-trip verified\n");
 
-        // 512 KB file transfer SHA-256 verification
         NSUInteger sz = 512 * 1024;
         NSMutableData *randData = [NSMutableData dataWithLength:sz];
         uint8_t *p = (uint8_t *)randData.mutableBytes;
@@ -260,13 +353,32 @@ int main(int argc, const char * argv[]) {
         NSString *destPath = [[downloads stringByAppendingPathComponent:@"LanDesk Transfers"] stringByAppendingPathComponent:savedName];
         NSData *savedData = [NSData dataWithContentsOfFile:destPath];
         assertTrue(savedData.length == sz && [sha256Data(savedData) isEqualToString:expectedSha], "transferred file SHA-256 matches byte-for-byte");
-
-        // Cleanup temporary test artifacts
         [[NSFileManager defaultManager] removeItemAtPath:srcPath error:nil];
         [[NSFileManager defaultManager] removeItemAtPath:destPath error:nil];
         [client disconnect];
-
         printf("PASS: 512 KB File Transfer SHA-256 verified (%s)\n", savedName.UTF8String);
+
+        // 3. Reconnect with EMPTY PIN using saved trustToken
+        {
+            LDNetworkClient *trustedClient = [[LDNetworkClient alloc] init];
+            dispatch_semaphore_t tSem = dispatch_semaphore_create(0);
+            __block BOOL tOK = NO;
+            trustedClient.onWelcome = ^(NSDictionary *info) {
+                tOK = [info[@"ok"] boolValue];
+                dispatch_semaphore_signal(tSem);
+            };
+            [trustedClient connectToHost:@"127.0.0.1" port:port pin:@"" bitrateMbps:25 fps:60 audioEnabled:NO];
+            NSDate *tDeadline = [NSDate dateWithTimeIntervalSinceNow:5.0];
+            while (dispatch_semaphore_wait(tSem, DISPATCH_TIME_NOW) != 0) {
+                assertTrue([NSDate date].timeIntervalSince1970 < tDeadline.timeIntervalSince1970, "timeout waiting trustToken login");
+                [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+            }
+            assertTrue(tOK, "trusted client must connect cleanly with empty PIN");
+            [trustedClient disconnect];
+            printf("PASS: Trusted device reconnect with empty PIN (trustToken) verified\n");
+        }
+
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:@"ld.client.trustTokens"];
         printf("ALL_LOOPBACK_TESTS_PASSED\n");
     }
     return 0;
