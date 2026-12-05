@@ -1,8 +1,9 @@
-#import <Foundation/Foundation.h>
+#import <Cocoa/Cocoa.h>
 #import <CommonCrypto/CommonDigest.h>
 #include <unistd.h>
 #import "../Shared/LanDeskProtocol.h"
 #import "../Client/LDNetworkClient.h"
+#import "../Client/LDVideoView.h"
 
 static void assertTrue(BOOL cond, const char *msg) {
     if (!cond) {
@@ -71,10 +72,75 @@ static void testProtocolPackUnpack(void) {
     printf("PASS: Wire protocol binary pack/unpack checks\n");
 }
 
+static void testVideoViewTrackpadEvents(void) {
+    [NSApplication sharedApplication];
+    LDVideoView *view = [[LDVideoView alloc] initWithFrame:NSMakeRect(0, 0, 1280, 800)];
+    view.remoteResolution = CGSizeMake(2560, 1600);
+
+    __block BOOL gotScroll = NO;
+    __block LDMousePayload scrollPayload;
+    memset(&scrollPayload, 0, sizeof(scrollPayload));
+    __block BOOL gotMove = NO;
+    __block LDMousePayload movePayload;
+    memset(&movePayload, 0, sizeof(movePayload));
+
+    view.onMousePayload = ^(LDMousePayload p) {
+        if (p.subtype == LDMouseScroll) {
+            gotScroll = YES;
+            scrollPayload = p;
+        } else if (p.subtype == LDMouseMove) {
+            gotMove = YES;
+            movePayload = p;
+        }
+    };
+
+    // 1. Synthesize real CGEvent scroll wheel with continuous pixel phase (NSEventPhaseChanged = 4 -> CGScrollPhaseChanged = 2)
+    CGEventRef cgSc = CGEventCreateScrollWheelEvent2(NULL, kCGScrollEventUnitPixel, 2, -18, 6, 0);
+    CGEventSetIntegerValueField(cgSc, kCGScrollWheelEventIsContinuous, 1);
+    CGEventSetIntegerValueField(cgSc, kCGScrollWheelEventScrollPhase, kCGScrollPhaseChanged);
+    NSEvent *scEvent = [NSEvent eventWithCGEvent:cgSc];
+    CFRelease(cgSc);
+    assertTrue(scEvent != nil, "synthetic scroll NSEvent created");
+
+    @try {
+        [view scrollWheel:scEvent];
+    } @catch (NSException *ex) {
+        fprintf(stderr, "FAIL: scrollWheel threw %s: %s\n", ex.name.UTF8String, ex.reason.UTF8String);
+        exit(1);
+    }
+    assertTrue(gotScroll, "scrollWheel must emit LDMouseScroll payload");
+    assertTrue(scrollPayload.subtype == LDMouseScroll, "scroll subtype is LDMouseScroll");
+    assertTrue(fabsf(scrollPayload.deltaY) > 0.1f, "scroll deltaY non-zero");
+    uint32_t mappedPhase = scrollPayload.scrollFlags & 0xFFu;
+    BOOL precise = ((scrollPayload.scrollFlags >> 16) & 0x1u) != 0;
+    assertTrue(mappedPhase == 2u, "NSEventPhaseChanged must map to kCGScrollPhaseChanged (2), not Ended (4)");
+    assertTrue(precise, "trackpad scroll must preserve precise bit");
+
+    // 2. Mouse move event
+    NSEvent *mvEvent = [NSEvent mouseEventWithType:NSEventTypeMouseMoved
+                                          location:NSMakePoint(640, 400)
+                                     modifierFlags:0
+                                         timestamp:0
+                                      windowNumber:0
+                                           context:nil
+                                       eventNumber:1
+                                        clickCount:0
+                                          pressure:0];
+    @try {
+        [view mouseMoved:mvEvent];
+    } @catch (NSException *ex) {
+        fprintf(stderr, "FAIL: mouseMoved threw %s: %s\n", ex.name.UTF8String, ex.reason.UTF8String);
+        exit(1);
+    }
+    assertTrue(gotMove && movePayload.subtype == LDMouseMove, "mouseMoved must emit LDMouseMove payload");
+    printf("PASS: Trackpad scrollWheel & mouseMoved regression checks\n");
+}
+
 int main(int argc, const char * argv[]) {
     @autoreleasepool {
         alarm(25);
         testProtocolPackUnpack();
+        testVideoViewTrackpadEvents();
 
         assertTrue(argc >= 3, "Usage: LoopbackTest <port> <pin>");
         uint16_t port = (uint16_t)atoi(argv[1]);

@@ -39,10 +39,11 @@ echo "Codesign strict verification PASSED"
 hdiutil verify "$DIST_DIR/LanDesk-v2.0.0-macOS.dmg"
 echo "DMG integrity verification PASSED"
 
-echo "=== 4. Compiling & Running Encrypted TLS 1.2 PSK Loopback Suite ==="
-clang -fobjc-arc -O2 -Wall -isysroot "$SDK" -arch arm64 -mmacosx-version-min=11.0 \
-  "$ROOT_DIR/Tests/LoopbackTest.m" "$ROOT_DIR/Client/LDNetworkClient.m" \
-  -framework Foundation -framework Network -framework Security \
+echo "=== 4. Compiling & Running Encrypted TLS 1.2 PSK Loopback + Trackpad Suite ==="
+clang -fobjc-arc -O2 -Wall -Wno-unused-parameter -isysroot "$SDK" -arch arm64 -mmacosx-version-min=11.0 \
+  "$ROOT_DIR/Tests/LoopbackTest.m" "$ROOT_DIR/Client/LDNetworkClient.m" "$ROOT_DIR/Client/LDVideoView.m" \
+  -framework Cocoa -framework Network -framework Security -framework VideoToolbox \
+  -framework CoreMedia -framework CoreVideo -framework IOSurface -framework QuartzCore \
   -o "$BUILD_DIR/LoopbackTest"
 
 TEST_PIN="592831"

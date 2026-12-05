@@ -3,6 +3,8 @@ import CoreGraphics
 
 final class InputInjector {
     var activeDisplayID: CGDirectDisplayID = CGMainDisplayID()
+    private var currentModifiers: CGEventFlags = []
+    private var lastCursorPoint: CGPoint?
 
     private let allowedModifierMask: UInt64 = (
         CGEventFlags.maskAlphaShift.rawValue |
@@ -26,6 +28,22 @@ final class InputInjector {
         return CGPoint(x: x, y: y)
     }
 
+    private func syncCursorIfNeeded(_ pt: CGPoint) {
+        let moved: Bool
+        if let prev = lastCursorPoint {
+            moved = hypot(prev.x - pt.x, prev.y - pt.y) > 1.0
+        } else {
+            moved = true
+        }
+        if moved, let mv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+            if !currentModifiers.isEmpty {
+                mv.flags = currentModifiers
+            }
+            mv.post(tap: .cghidEventTap)
+            lastCursorPoint = pt
+        }
+    }
+
     func handleMouse(_ payload: LDMousePayload) {
         let pt = mapPoint(normX: payload.normX, normY: payload.normY)
         let subtype = LDMouseSubtype(rawValue: UInt32(payload.subtype))
@@ -33,6 +51,7 @@ final class InputInjector {
 
         switch subtype {
         case LDMouseScroll:
+            syncCursorIfNeeded(pt)
             let flags = payload.scrollFlags
             let scrollPhase = Int64(flags & 0xFF)
             let momentumPhase = Int64((flags >> 8) & 0xFF)
@@ -57,10 +76,16 @@ final class InputInjector {
                     wheel2: dx,
                     wheel3: 0
                 ) {
+                    ev.location = pt
+                    if !currentModifiers.isEmpty {
+                        ev.flags = currentModifiers
+                    }
                     if isPrecise {
                         ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
-                        ev.setDoubleValueField(.scrollWheelEventPointDeltaAxis1, value: Double(payload.deltaY))
-                        ev.setDoubleValueField(.scrollWheelEventPointDeltaAxis2, value: Double(payload.deltaX))
+                        ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64(dy))
+                        ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: Int64(dx))
+                        ev.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: Double(payload.deltaY))
+                        ev.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: Double(payload.deltaX))
                         ev.setIntegerValueField(.scrollWheelEventScrollPhase, value: scrollPhase)
                         ev.setIntegerValueField(.scrollWheelEventMomentumPhase, value: momentumPhase)
                     }
@@ -69,23 +94,24 @@ final class InputInjector {
             }
         case LDMouseMove:
             if let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+                if !currentModifiers.isEmpty {
+                    ev.flags = currentModifiers
+                }
                 ev.post(tap: .cghidEventTap)
+                lastCursorPoint = pt
             }
         case LDMouseLeftDown:
-            if let mv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
-                mv.post(tap: .cghidEventTap)
-            }
+            syncCursorIfNeeded(pt)
             postMouse(.leftMouseDown, button: .left, pt: pt, clickCount: clicks)
         case LDMouseLeftUp:
             postMouse(.leftMouseUp, button: .left, pt: pt, clickCount: clicks)
         case LDMouseRightDown:
-            if let mv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
-                mv.post(tap: .cghidEventTap)
-            }
+            syncCursorIfNeeded(pt)
             postMouse(.rightMouseDown, button: .right, pt: pt, clickCount: clicks)
         case LDMouseRightUp:
             postMouse(.rightMouseUp, button: .right, pt: pt, clickCount: clicks)
         case LDMouseOtherDown:
+            syncCursorIfNeeded(pt)
             postMouse(.otherMouseDown, button: .center, pt: pt, clickCount: clicks, rawBtn: Int64(payload.buttonNumber))
         case LDMouseOtherUp:
             postMouse(.otherMouseUp, button: .center, pt: pt, clickCount: clicks, rawBtn: Int64(payload.buttonNumber))
@@ -106,13 +132,18 @@ final class InputInjector {
             if button == .center && rawBtn > 0 {
                 ev.setIntegerValueField(.mouseEventButtonNumber, value: rawBtn)
             }
+            if !currentModifiers.isEmpty {
+                ev.flags = currentModifiers
+            }
             ev.post(tap: .cghidEventTap)
+            lastCursorPoint = pt
         }
     }
 
     func handleKey(_ payload: LDKeyPayload) {
         let subtype = LDKeySubtype(rawValue: UInt32(payload.subtype))
         let flags = cleanFlags(payload.modifiers)
+        currentModifiers = flags
         let keyCode = CGKeyCode(payload.keyCode)
 
         switch subtype {

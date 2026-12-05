@@ -409,6 +409,25 @@ static void LDDecodeOutputCallback(
     return NSMakeRect(x, y, w, h);
 }
 
+static uint32_t ld_map_scroll_phase(NSEventPhase phase) {
+    if (phase & NSEventPhaseBegan)      return 1u;   // kCGScrollPhaseBegan
+    if (phase & NSEventPhaseChanged)    return 2u;   // kCGScrollPhaseChanged
+    if (phase & NSEventPhaseStationary) return 2u;   // kCGScrollPhaseChanged
+    if (phase & NSEventPhaseEnded)      return 4u;   // kCGScrollPhaseEnded
+    if (phase & NSEventPhaseCancelled)  return 8u;   // kCGScrollPhaseCancelled
+    if (phase & NSEventPhaseMayBegin)   return 128u; // kCGScrollPhaseMayBegin
+    return 0u;
+}
+
+static uint32_t ld_map_momentum_phase(NSEventPhase phase) {
+    if (phase & NSEventPhaseBegan)      return 1u;   // kCGMomentumScrollPhaseBegin
+    if (phase & NSEventPhaseChanged)    return 2u;   // kCGMomentumScrollPhaseContinue
+    if (phase & NSEventPhaseStationary) return 2u;   // kCGMomentumScrollPhaseContinue
+    if (phase & NSEventPhaseEnded)      return 3u;   // kCGMomentumScrollPhaseEnd
+    if (phase & NSEventPhaseCancelled)  return 3u;   // kCGMomentumScrollPhaseEnd
+    return 0u;
+}
+
 - (void)sendMouseEvent:(NSEvent *)event subtype:(LDMouseSubtype)subtype {
     if (!self.mouseControlEnabled || !self.onMousePayload) return;
     NSPoint loc = [self convertPoint:event.locationInWindow fromView:nil];
@@ -441,19 +460,24 @@ static void LDDecodeOutputCallback(
     LDMousePayload p;
     memset(&p, 0, sizeof(p));
     p.subtype = (uint8_t)subtype;
-    p.clickCount = (uint8_t)MIN(3, MAX(1, event.clickCount));
-    p.buttonNumber = (uint16_t)event.buttonNumber;
-    p.normX = nx;
-    p.normY = ny;
     if (subtype == LDMouseScroll) {
         BOOL precise = event.hasPreciseScrollingDeltas;
-        CGFloat mul = precise ? 1.5 : 14.0;
+        CGFloat mul = precise ? 1.0 : 12.0;
         p.deltaX = (float)(event.scrollingDeltaX * mul);
         p.deltaY = (float)(event.scrollingDeltaY * mul);
-        uint32_t ph = (uint32_t)event.phase & 0xFFu;
-        uint32_t mph = (uint32_t)event.momentumPhase & 0xFFu;
-        p.scrollFlags = ph | (mph << 8) | (precise ? (1u << 16) : 0u);
+        uint32_t ph = ld_map_scroll_phase(event.phase);
+        uint32_t mph = ld_map_momentum_phase(event.momentumPhase);
+        p.scrollFlags = (ph & 0xFFu) | ((mph & 0xFFu) << 8) | (precise ? (1u << 16) : 0u);
+        if (p.deltaX == 0.0f && p.deltaY == 0.0f && ph == 0u && mph == 0u) {
+            return;
+        }
+    } else if (subtype != LDMouseMove) {
+        // NOTE: Only button/drag NSEvents support -clickCount / -buttonNumber (reading clickCount on ScrollWheel throws!)
+        p.clickCount = (uint8_t)MIN(3, MAX(1, event.clickCount));
+        p.buttonNumber = (uint16_t)event.buttonNumber;
     }
+    p.normX = nx;
+    p.normY = ny;
     self.onMousePayload(p);
 }
 
