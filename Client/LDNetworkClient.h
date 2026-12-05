@@ -1,0 +1,58 @@
+#import <Foundation/Foundation.h>
+#import <Network/Network.h>
+#import "../Shared/LanDeskProtocol.h"
+
+NS_ASSUME_NONNULL_BEGIN
+
+@interface LDDiscoveredHost : NSObject
+@property (nonatomic, copy) NSString *name;
+@property (nonatomic, strong) nw_endpoint_t endpoint;
+@end
+
+@interface LDNetworkClient : NSObject
+
+@property (nonatomic, readonly) BOOL isConnected;
+@property (nonatomic, readonly) BOOL isAuthenticated;
+@property (nonatomic, assign) int clientPixelWidth;
+@property (nonatomic, assign) int clientPixelHeight;
+@property (nonatomic, assign) BOOL trustThisDevice;
+
+@property (nonatomic, copy, nullable) void (^onHostsChanged)(NSArray<LDDiscoveredHost *> *hosts);
+@property (nonatomic, copy, nullable) void (^onWelcome)(NSDictionary *info);
+@property (nonatomic, copy, nullable) void (^onDisconnected)(NSString * _Nullable reason);
+@property (nonatomic, copy, nullable) void (^onVideoConfig)(NSData *configData);
+@property (nonatomic, copy, nullable) void (^onVideoFrame)(NSData *frameData, BOOL isKeyframe, uint32_t tsMs);
+@property (nonatomic, copy, nullable) void (^onAudioPCM)(NSData *pcmData, uint32_t tsMs);
+@property (nonatomic, copy, nullable) void (^onClipboard)(uint8_t kind, NSData *content);
+@property (nonatomic, copy, nullable) void (^onLatencyMs)(double rttMs);
+
+- (void)startBrowsing;
+- (void)stopBrowsing;
+
+- (void)connectToEndpoint:(nw_endpoint_t)endpoint
+                      pin:(NSString *)pin
+              bitrateMbps:(int)bitrateMbps
+                      fps:(int)fps
+             audioEnabled:(BOOL)audioEnabled;
+
+- (void)connectToHost:(NSString *)host
+                 port:(uint16_t)port
+                  pin:(NSString *)pin
+          bitrateMbps:(int)bitrateMbps
+                  fps:(int)fps
+         audioEnabled:(BOOL)audioEnabled;
+
+- (void)disconnect;
+
+- (void)sendMouse:(const LDMousePayload *)mouse;
+- (void)sendKey:(const LDKeyPayload *)key;
+- (void)sendClipboardKind:(uint8_t)kind content:(NSData *)content;
+- (void)sendControlJSON:(NSDictionary *)obj;
+
+- (void)sendFileAtURL:(NSURL *)url
+             progress:(nullable void (^)(NSString *fileName, double fraction))progressBlock
+           completion:(nullable void (^)(BOOL ok, NSString *message))completionBlock;
+
+@end
+
+NS_ASSUME_NONNULL_END

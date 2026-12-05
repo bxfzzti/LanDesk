@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LanDesk · 开源免费的 macOS 局域网原生远程桌面</title>
+  <meta name="description" content="零登录、零广告、零第三方中转的 macOS 原生局域网远程桌面。TLS 1.2 AES-128-GCM 加密，VideoToolbox 60fps 硬编硬解，IOSurface 零缓冲直出，支持 macOS 11+ Intel 老 Mac。">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="LanDesk · 开源免费的 macOS 局域网原生远程桌面">
+  <meta property="og:description" content="TLS 加密 · 60fps VideoToolbox 硬编硬解 · 自适应 Retina 虚拟屏 · 48kHz 系统声音 · 原生触摸板手势 · 兼容 2014 Intel Mac">
+  <meta property="og:url" content="https://desk.dayai.vip">
+  <meta property="og:image" content="https://desk.dayai.vip/og.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="LanDesk · macOS 局域网原生远程桌面">
+  <meta name="twitter:description" content="零登录、零中转、TLS 加密、60fps 硬解，支持 Intel macOS 11+ 与 Apple Silicon。">
+  <meta name="twitter:image" content="https://desk.dayai.vip/og.png">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+
+  <header class="nav">
+    <div class="container nav-inner">
+      <a class="brand" href="#">
+        <img src="/icon.svg" alt="LanDesk Logo">
+        <span>LanDesk</span>
+      </a>
+      <nav class="nav-links">
+        <a class="hide-sm" href="#features">核心特性</a>
+        <a class="hide-sm" href="#download">下载安装包</a>
+        <a class="hide-sm" href="#quickstart">3 步上手</a>
+        <a class="hide-sm" href="#compat">兼容性</a>
+        <a href="https://github.com/bxfzzti/LanDesk" target="_blank" rel="noopener">GitHub</a>
+        <a class="nav-cta" href="#download">免费下载 v2.0</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container">
+        <div class="pill">
+          <span class="pill-dot"></span>
+          <span>v2.0.0 开源发布 · MIT License · 零登录零中转</span>
+        </div>
+        <h1>把局域网内的另一台 Mac，<br>变得像本机一样丝滑。</h1>
+        <p class="hero-sub">
+          专为 Mac 之间局域网互控打造的纯原生桌面工具。VideoToolbox 60fps 硬编硬解 + IOSurface 零缓冲渲染 + TLS 加密直连，老款 Intel Mac 也能满帧清凉运行。
+        </p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="https://github.com/bxfzzti/LanDesk/releases/download/v2.0.0/LanDesk-v2.0.0-macOS.dmg">
+            下载双端合一镜像 (.dmg)
+          </a>
+          <a class="btn btn-secondary" href="https://github.com/bxfzzti/LanDesk" target="_blank" rel="noopener">
+            查看 GitHub 源码
+          </a>
+        </div>
+        <div class="hero-meta">
+          DMG 约 3.6 MB（Client 仅 977 KB）· 支持 macOS 11 Big Sur ~ 最新版 · <a href="#gatekeeper">首次安装免签名修复说明</a>
+        </div>
+
+        <div class="stats-strip">
+          <div class="stat-card">
+            <div class="stat-val">&lt; 5 ms</div>
+            <div class="stat-lbl">局域网内端到端延迟</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-val">60 fps</div>
+            <div class="stat-lbl">H.264 硬编硬解零缓冲</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-val">TLS 1.2</div>
+            <div class="stat-lbl">AES-128-GCM 加密直连</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-val">macOS 11+</div>
+            <div class="stat-lbl">Intel + M 系全架构通用</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="features" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2>每一毫秒的跟手度，都来自底层重构</h2>
+          <p>彻底抛弃卡顿的跨平台框架，Host 与 Client 全量采用苹果原生媒体与图形管线。</p>
+        </div>
+        <div class="bento">
+          <article class="card">
+            <div class="card-icon">⚡</div>
+            <h3>IOSurface 零缓冲直出</h3>
+            <p>主控端直接通过 <code>VTDecompressionSession</code> 硬件解码并绑定 <code>CALayer.contents</code>，彻底消除拖动窗口虚影与队列堆积，老 Mac 风扇安静。</p>
+          </article>
+          <article class="card">
+            <div class="card-icon">🖥️</div>
+            <h3>自适应 1:1 Retina 虚拟屏</h3>
+            <p>自动读取主控 Mac 屏幕真实像素（16:10 / 16:9 / 刘海屏），动态创建物理镜像虚拟显示器并同步 Dock 与窗口，无黑边、不发虚。</p>
+          </article>
+          <article class="card">
+            <div class="card-icon">🔒</div>
+            <h3>局域网 TLS 加密与信任审批</h3>
+            <p>全部画面、键盘密码、剪贴板与文件均经 TLS AES-128-GCM 加密；新设备接入支持像 AirDrop 一样弹窗「允许一次 / 始终信任 / 拒绝」。</p>
+          </article>
+          <article class="card">
+            <div class="card-icon">👆</div>
+            <h3>完整苹果触摸板手势</h3>
+            <p>支持双指高帧率惯性滚动、双指捏合缩放（⌘+/⌘-）、双指轻扫前进后退，以及 ⌘⇥ 快捷键穿透（Ctrl+Option+Cmd+G 一键切回本机）。</p>
+          </article>
+          <article class="card">
+            <div class="card-icon">📁</div>
+            <h3>48kHz 声音 + 拖拽传文件</h3>
+            <p>同步被控端 Mac 系统音频；支持文本/图片双向剪贴板，文件与文件夹直接拖入远程画面，SHA-256 校验保存至对方下载目录。</p>
+          </article>
+          <article class="card">
+            <div class="card-icon">📡</div>
+            <h3>内置局域网客户端快传页</h3>
+            <p>Host 菜单栏一键开启内置轻量 HTTP 服务，同一 Wi-Fi 下另一台 Mac 直接打开浏览器即可下载客户端，不依赖外网与网盘。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="download" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <h2>选择适合你的安装包</h2>
+          <p>所有二进制均基于 GitHub 公开源码编译（Universal 通用架构：同时原生支持 Apple Silicon 与 Intel Mac）。</p>
+        </div>
+        <div class="dl-grid">
+          <div class="dl-card featured">
+            <div>
+              <span class="dl-tag">推荐下载 · 双端完整包</span>
+              <h3>LanDesk v2.0.0 镜像 (.dmg)</h3>
+              <p>内含被控端 <strong>LanDeskHost.app</strong>、主控端 <strong>LanDeskClient.app</strong>、应用程序快捷方式，以及「首次打开修复.command」。</p>
+            </div>
+            <a class="btn btn-primary" href="https://github.com/bxfzzti/LanDesk/releases/download/v2.0.0/LanDesk-v2.0.0-macOS.dmg">
+              下载 .dmg 安装包
+            </a>
+          </div>
+
+          <div class="dl-card">
+            <div>
+              <span class="dl-tag">被控端 · macOS 14+</span>
+              <h3>LanDeskHost (被控端)</h3>
+              <p>运行在需要被控制的 Mac（如 Mac mini / iMac / Mac Studio）上，提供菜单栏管理、首次向导、信任审批与多屏切换。</p>
+            </div>
+            <a class="btn btn-secondary" href="https://github.com/bxfzzti/LanDesk/releases/download/v2.0.0/LanDeskHost-macOS14+-Universal.zip">
+              下载 Host (.zip)
+            </a>
+          </div>
+
+          <div class="dl-card">
+            <div>
+              <span class="dl-tag">主控端 · macOS 11+</span>
+              <h3>LanDeskClient (主控端)</h3>
+              <p>运行在控制方笔记本或老款 Intel Mac 上，Pure Objective-C 编写，完美兼容 macOS 11 Big Sur 及以上系统。</p>
+            </div>
+            <a class="btn btn-secondary" href="https://github.com/bxfzzti/LanDesk/releases/download/v2.0.0/LanDeskClient-macOS11+-Universal.zip">
+              下载 Client (.zip)
+            </a>
+          </div>
+        </div>
+
+        <div id="gatekeeper" class="terminal-box">
+          <div class="terminal-info">
+            <h4>开源软件未向 Apple 购买付费公证，首次打开被拦截怎么办？</h4>
+            <p>将 App 拖进「应用程序」后，可以双击 DMG 里的「首次打开修复.command」，或右键 → 打开，或在终端执行下方命令清除下载隔离属性：</p>
+          </div>
+          <div class="terminal-cmd">
+            <code id="fix-cmd">xattr -cr /Applications/LanDeskHost.app /Applications/LanDeskClient.app</code>
+            <button class="copy-btn" type="button" onclick="copyFixCmd(this)">复制命令</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2>3 步开启超低延迟局域网遥控</h2>
+          <p>无需注册账号，不上传任何隐私数据，完全在自家/办公室内网运行。</p>
+        </div>
+        <div class="steps">
+          <div class="card">
+            <div class="step-num">1</div>
+            <h3>在被控端打开 Host</h3>
+            <p>启动 <code>LanDeskHost.app</code>，跟随首次启动向导依次开启「屏幕录制」与「辅助功能」两项系统权限，顶部菜单栏会显示就绪状态与 6 位配对码。</p>
+          </div>
+          <div class="card">
+            <div class="step-num">2</div>
+            <h3>在主控端连接</h3>
+            <p>在另一台 Mac 打开 <code>LanDeskClient.app</code>，Bonjour 自动列表点击即可发现主机。输入 6 位配对码（或留空，直接在被控端弹窗点击「始终信任」）。</p>
+          </div>
+          <div class="card">
+            <div class="step-num">3</div>
+            <h3>顶部呼出控制栏</h3>
+            <p>鼠标滑到远程画面顶部边缘自动滑出工具栏：实时调整 15–50M 码率、开启自适应虚拟屏、切换多显示器、启用 ⌘⇥ 快捷键穿透。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="compat" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <h2>系统兼容与推荐场景</h2>
+          <p>针对旧设备续航、多屏幕办公、高码率文字清晰度做了精细调校。</p>
+        </div>
+        <table class="matrix">
+          <thead>
+            <tr>
+              <th>组件</th>
+              <th>最低系统要求</th>
+              <th>CPU 架构支持</th>
+              <th>核心技术栈</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>LanDeskHost（被控端）</strong></td>
+              <td>macOS 14 Sonoma 及以上</td>
+              <td>Apple Silicon + Intel 64 位 (Universal)</td>
+              <td>ScreenCaptureKit + VideoToolbox H.264 + CGVirtualDisplay</td>
+            </tr>
+            <tr>
+              <td><strong>LanDeskClient（主控端）</strong></td>
+              <td>macOS 11 Big Sur 及以上</td>
+              <td>Apple Silicon + Intel 64 位 (Universal)</td>
+              <td>Objective-C + VTDecompressionSession + IOSurface + AVAudioEngine</td>
+            </tr>
+            <tr>
+              <td><strong>传输安全</strong></td>
+              <td>全版本内置</td>
+              <td>无需任何外部证书或配置</td>
+              <td>Network.framework TLS 1.2 AES-128-GCM-SHA256 + 设备信任令牌</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div>LanDesk · MIT Open Source · Built with native Apple frameworks.</div>
+      <div class="footer-links">
+        <a href="https://github.com/bxfzzti/LanDesk" target="_blank" rel="noopener">GitHub 仓库</a>
+        <a href="https://github.com/bxfzzti/LanDesk/releases" target="_blank" rel="noopener">版本发布页</a>
+        <a href="https://github.com/bxfzzti/LanDesk/issues" target="_blank" rel="noopener">反馈问题</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    function copyFixCmd(btn) {
+      var text = document.getElementById('fix-cmd').textContent;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function() {
+          btn.textContent = '已复制 ✓';
+          setTimeout(function() { btn.textContent = '复制命令'; }, 2000);
+        });
+      }
+    }
+  </script>
+</body>
+</html>

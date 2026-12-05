@@ -1,0 +1,211 @@
+import Foundation
+import VideoToolbox
+import CoreMedia
+import CoreVideo
+
+final class VideoEncoder {
+    private var session: VTCompressionSession?
+    private let queue = DispatchQueue(label: "com.landesk.videoencoder")
+    private var width: Int32 = 0
+    private var height: Int32 = 0
+    private var fps: Int = 60
+    private var bitrateMbps: Int = 20
+    private var forceNextKeyframe = true
+    private var lastConfigData: Data?
+
+    var onConfig: ((Data) -> Void)?
+    var onFrame: ((Data, Bool, UInt32) -> Void)?
+
+    func configure(width: Int, height: Int, fps: Int, bitrateMbps: Int) {
+        queue.sync {
+            let w = Int32(width)
+            let h = Int32(height)
+            if self.session != nil && self.width == w && self.height == h {
+                self.fps = fps
+                self.bitrateMbps = bitrateMbps
+                self.applyRatePropertiesLocked()
+                self.forceNextKeyframe = true
+                return
+            }
+            self.invalidateLocked()
+            self.width = w
+            self.height = h
+            self.fps = fps
+            self.bitrateMbps = bitrateMbps
+            self.forceNextKeyframe = true
+            self.createSessionLocked()
+        }
+    }
+
+    func forceKeyframe() {
+        queue.async {
+            self.forceNextKeyframe = true
+            self.lastConfigData = nil
+        }
+    }
+
+    func updateBitrate(_ mbps: Int) {
+        queue.async {
+            self.bitrateMbps = max(4, min(60, mbps))
+            self.applyRatePropertiesLocked()
+        }
+    }
+
+    func encode(pixelBuffer: CVPixelBuffer, pts: CMTime, timestampMs: UInt32) {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            let pw = Int32(CVPixelBufferGetWidth(pixelBuffer))
+            let ph = Int32(CVPixelBufferGetHeight(pixelBuffer))
+            if self.session == nil || self.width != pw || self.height != ph {
+                self.invalidateLocked()
+                self.width = pw
+                self.height = ph
+                self.createSessionLocked()
+            }
+            guard let sess = self.session else { return }
+
+            var frameProps: CFDictionary?
+            if self.forceNextKeyframe {
+                frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
+                self.forceNextKeyframe = false
+            }
+
+            let ctx = Unmanaged.passRetained(FrameContext(encoder: self, tsMs: timestampMs)).toOpaque()
+            let status = VTCompressionSessionEncodeFrame(
+                sess,
+                imageBuffer: pixelBuffer,
+                presentationTimeStamp: pts,
+                duration: CMTime(value: 1, timescale: Int32(max(1, self.fps))),
+                frameProperties: frameProps,
+                sourceFrameRefcon: ctx,
+                infoFlagsOut: nil
+            )
+            if status != noErr {
+                Unmanaged<FrameContext>.fromOpaque(ctx).release()
+            }
+        }
+    }
+
+    func invalidate() {
+        queue.sync {
+            self.invalidateLocked()
+        }
+    }
+
+    private func invalidateLocked() {
+        if let s = session {
+            VTCompressionSessionInvalidate(s)
+            session = nil
+        }
+        lastConfigData = nil
+    }
+
+    private func createSessionLocked() {
+        guard width > 0, height > 0 else { return }
+
+        let encoderSpec: [String: Any] = [
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true
+        ]
+        var outSession: VTCompressionSession?
+        let callback: VTCompressionOutputCallback = { _, sourceFrameRefcon, status, _, sampleBuffer in
+            guard let refcon = sourceFrameRefcon else { return }
+            let frameCtx = Unmanaged<FrameContext>.fromOpaque(refcon).takeRetainedValue()
+            guard status == noErr, let sbuf = sampleBuffer, let enc = frameCtx.encoder else { return }
+            enc.handleEncodedSample(sbuf, tsMs: frameCtx.tsMs)
+        }
+
+        let status = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: width,
+            height: height,
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: encoderSpec as CFDictionary,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: callback,
+            refcon: nil,
+            compressionSessionOut: &outSession
+        )
+        guard status == noErr, let sess = outSession else { return }
+
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: 0.92))
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 4))
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 4.0))
+        self.session = sess
+        applyRatePropertiesLocked()
+        VTCompressionSessionPrepareToEncodeFrames(sess)
+    }
+
+    private func applyRatePropertiesLocked() {
+        guard let sess = session else { return }
+        let bps = bitrateMbps * 1_000_000
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bps))
+    }
+
+    private func handleEncodedSample(_ sampleBuffer: CMSampleBuffer, tsMs: UInt32) {
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]]
+        let notSync = (attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
+        let isKeyframe = !notSync
+
+        if isKeyframe, let fmt = CMSampleBufferGetFormatDescription(sampleBuffer) {
+            if let cfg = Self.extractParameterSets(fmt), cfg != lastConfigData {
+                lastConfigData = cfg
+                onConfig?(cfg)
+            }
+        }
+
+        guard let block = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+        var totalLen: Int = 0
+        var ptr: UnsafeMutablePointer<Int8>?
+        let status = CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &ptr)
+        guard status == kCMBlockBufferNoErr, let rawPtr = ptr, totalLen > 0 else { return }
+
+        let data = Data(bytes: rawPtr, count: totalLen)
+        onFrame?(data, isKeyframe, tsMs)
+    }
+
+    private static func extractParameterSets(_ fmt: CMFormatDescription) -> Data? {
+        var spsPtr: UnsafePointer<UInt8>?
+        var spsSize: Int = 0
+        var count: Int = 0
+        var nalHeaderLen: Int32 = 0
+        guard CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+            fmt, parameterSetIndex: 0, parameterSetPointerOut: &spsPtr, parameterSetSizeOut: &spsSize,
+            parameterSetCountOut: &count, nalUnitHeaderLengthOut: &nalHeaderLen
+        ) == noErr, let sps = spsPtr, count >= 2 else { return nil }
+
+        var ppsPtr: UnsafePointer<UInt8>?
+        var ppsSize: Int = 0
+        guard CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+            fmt, parameterSetIndex: 1, parameterSetPointerOut: &ppsPtr, parameterSetSizeOut: &ppsSize,
+            parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil
+        ) == noErr, let pps = ppsPtr else { return nil }
+
+        var out = Data(capacity: 4 + spsSize + ppsSize)
+        var sLenBE = UInt16(spsSize).bigEndian
+        var pLenBE = UInt16(ppsSize).bigEndian
+        out.append(Data(bytes: &sLenBE, count: 2))
+        out.append(sps, count: spsSize)
+        out.append(Data(bytes: &pLenBE, count: 2))
+        out.append(pps, count: ppsSize)
+        return out
+    }
+
+    private final class FrameContext {
+        weak var encoder: VideoEncoder?
+        let tsMs: UInt32
+        init(encoder: VideoEncoder, tsMs: UInt32) {
+            self.encoder = encoder
+            self.tsMs = tsMs
+        }
+    }
+}
