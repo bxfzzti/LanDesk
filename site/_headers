@@ -12,3 +12,9 @@
 
 /og.png
   Cache-Control: public, max-age=86400
+
+/promo.mp4
+  Cache-Control: public, max-age=86400
+
+/promo-poster.jpg
+  Cache-Control: public, max-age=86400

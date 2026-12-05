@@ -15,7 +15,7 @@
   <meta name="twitter:description" content="零登录、零中转、TLS 加密、60fps 硬解，支持 Intel macOS 11+ 与 Apple Silicon。">
   <meta name="twitter:image" content="https://desk.dayai.vip/og.png">
   <link rel="icon" type="image/svg+xml" href="/icon.svg">
-  <link rel="stylesheet" href="/styles.css?v=2">
+  <link rel="stylesheet" href="/styles.css?v=3">
 </head>
 <body>
 
@@ -26,6 +26,7 @@
         <span>LanDesk</span>
       </a>
       <nav class="nav-links">
+        <a class="hide-sm" href="#demo">视频介绍</a>
         <a class="hide-sm" href="#features">核心特性</a>
         <a class="hide-sm" href="#download">下载安装包</a>
         <a class="hide-sm" href="#quickstart">3 步上手</a>
@@ -55,8 +56,8 @@
           <a class="btn btn-primary" href="https://github.com/bxfzzti/LanDesk/releases/download/v2.0.0/LanDesk-v2.0.0-macOS.dmg">
             下载双端合一镜像 (.dmg)
           </a>
-          <a class="btn btn-secondary" href="https://github.com/bxfzzti/LanDesk" target="_blank" rel="noopener">
-            查看 GitHub 源码
+          <a class="btn btn-secondary" href="#demo">
+            ▶ 观看 55 秒介绍视频
           </a>
         </div>
         <div class="hero-meta">
@@ -79,6 +80,42 @@
           <div class="stat-card">
             <div class="stat-val">macOS 11+</div>
             <div class="stat-lbl">Intel + M 系全架构通用</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="demo" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <h2>55 秒看懂 LanDesk</h2>
+          <p>专为小红书、抖音、视频号适配的 9:16 竖屏高清介绍，带中文配音与同步字幕，可直接保存转发给身边的 Mac 朋友。</p>
+        </div>
+        <div class="video-showcase">
+          <div class="video-frame">
+            <video controls playsinline preload="metadata" poster="/promo-poster.jpg" width="1080" height="1920">
+              <source src="/promo.mp4" type="video/mp4">
+              你的浏览器暂不支持 HTML5 视频播放，请点击右侧下载 MP4 观看。
+            </video>
+          </div>
+          <div class="video-info">
+            <span class="dl-tag">9:16 竖屏高清 · 1080×1920 · 3.6 MB</span>
+            <h3>为什么选苹果原生远程桌面？</h3>
+            <p class="video-desc">从卡顿痛点、底层硬解、生态手感，到局域网加密审批，一支短视频完整讲清。</p>
+            <ul class="video-chapters">
+              <li><span>00:00</span> 局域网两台 Mac 互控的卡顿与会员痛点</li>
+              <li><span>00:14</span> 60fps VideoToolbox 硬编硬解与 &lt; 5ms 延迟</li>
+              <li><span>00:25</span> Retina 虚拟屏、触摸板手势、声音与拖拽传文件</li>
+              <li><span>00:37</span> TLS 1.2 加密、AirDrop 式审批与 3 步快速上手</li>
+            </ul>
+            <div class="video-actions">
+              <a class="btn btn-primary" href="/promo.mp4" download="LanDesk-intro-9x16.mp4">
+                下载 9:16 介绍视频 (.mp4)
+              </a>
+              <a class="btn btn-secondary" href="#download">
+                立即下载 LanDesk v2.0
+              </a>
+            </div>
           </div>
         </div>
       </div>

@@ -1,0 +1,1050 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>LanDesk 9:16 Promo Renderer</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 540px;
+    height: 960px;
+    overflow: hidden;
+    background: #090d16;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+
+  #stage {
+    position: relative;
+    width: 540px;
+    height: 960px;
+    overflow: hidden;
+  }
+
+  #progress-track {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 4px;
+    background: rgba(128, 128, 128, 0.18);
+    z-index: 90;
+  }
+  #progress-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, #0a84ff, #34d399);
+  }
+
+  /* Persistent top brand bar */
+  #topbar {
+    position: absolute;
+    top: 38px;
+    left: 28px;
+    right: 28px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    z-index: 80;
+  }
+  .top-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px 6px 8px;
+    border-radius: 99px;
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    border: 1px solid transparent;
+  }
+  .top-brand.dark {
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.14);
+    color: #f8fafc;
+  }
+  .top-brand.light {
+    background: rgba(255, 255, 255, 0.86);
+    border-color: rgba(0, 0, 0, 0.08);
+    color: #1d1d1f;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.06);
+  }
+  .top-tag {
+    font-size: 12px;
+    font-weight: 600;
+    padding: 6px 12px;
+    border-radius: 99px;
+  }
+  .top-tag.dark {
+    background: rgba(255, 255, 255, 0.08);
+    color: #94a3b8;
+  }
+  .top-tag.light {
+    background: #eef5ff;
+    color: #0071e3;
+  }
+
+  /* Scenes base */
+  .scene {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    pointer-events: none;
+    overflow: hidden;
+  }
+  .scene-inner {
+    position: absolute;
+    top: 96px;
+    bottom: 184px;
+    left: 28px;
+    right: 28px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+  }
+
+  /* Scene 1: Hook (Dark) */
+  #scene-hook {
+    background: radial-gradient(520px 520px at 50% 25%, rgba(239, 68, 68, 0.16), transparent 70%),
+                linear-gradient(180deg, #080d1a 0%, #111827 100%);
+    color: #f8fafc;
+  }
+  .hook-kicker {
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: #f87171;
+    background: rgba(239, 68, 68, 0.14);
+    border: 1px solid rgba(239, 68, 68, 0.30);
+    padding: 6px 14px;
+    border-radius: 99px;
+    margin-bottom: 18px;
+  }
+  .hook-title {
+    font-size: 36px;
+    line-height: 1.24;
+    font-weight: 800;
+    text-align: center;
+    letter-spacing: -0.03em;
+    margin-bottom: 34px;
+  }
+  .hook-title span {
+    color: #fca5a5;
+  }
+  .hook-rig {
+    width: 100%;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 24px;
+    padding: 28px 22px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 24px;
+  }
+  .mac-pair {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .mac-node {
+    width: 128px;
+    padding: 16px 10px;
+    border-radius: 18px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    text-align: center;
+  }
+  .mac-node .ico { font-size: 30px; margin-bottom: 6px; }
+  .mac-node .lbl { font-size: 13px; font-weight: 700; color: #e2e8f0; }
+  .mac-node .sub { font-size: 11px; color: #94a3b8; margin-top: 2px; }
+  .lag-link {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+  }
+  .lag-line {
+    width: 100%;
+    height: 4px;
+    border-radius: 99px;
+    background: repeating-linear-gradient(90deg, #ef4444 0 10px, rgba(239,68,68,0.2) 10px 18px);
+  }
+  .lag-badge {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #fecaca;
+    background: rgba(239, 68, 68, 0.24);
+    padding: 3px 10px;
+    border-radius: 99px;
+  }
+  .pain-chips {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 10px;
+  }
+  .pain-chip {
+    background: rgba(239, 68, 68, 0.16);
+    border: 1px solid rgba(248, 113, 113, 0.32);
+    color: #fee2e2;
+    padding: 9px 14px;
+    border-radius: 12px;
+    font-size: 14px;
+    font-weight: 600;
+  }
+
+  /* Scene 2: Brand Reveal (Light Apple Hero) */
+  #scene-brand {
+    background: radial-gradient(640px 480px at 50% 18%, rgba(0, 113, 227, 0.13), transparent 70%),
+                #ffffff;
+    color: #1d1d1f;
+  }
+  .brand-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 15px;
+    border-radius: 99px;
+    background: #eef5ff;
+    color: #0071e3;
+    font-size: 13px;
+    font-weight: 700;
+    margin-bottom: 22px;
+  }
+  .green-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #16a34a;
+  }
+  .brand-icon-wrap {
+    width: 104px;
+    height: 104px;
+    border-radius: 26px;
+    box-shadow: 0 18px 42px rgba(0, 113, 227, 0.26);
+    margin-bottom: 18px;
+    overflow: hidden;
+  }
+  .brand-name {
+    font-size: 56px;
+    font-weight: 800;
+    letter-spacing: -0.04em;
+    line-height: 1.05;
+    margin-bottom: 10px;
+    color: #1d1d1f;
+  }
+  .brand-cat {
+    font-size: 24px;
+    font-weight: 700;
+    color: #1d1d1f;
+    letter-spacing: -0.02em;
+    margin-bottom: 12px;
+  }
+  .brand-desc {
+    font-size: 16px;
+    color: #6e6e73;
+    text-align: center;
+    line-height: 1.55;
+    max-width: 420px;
+    margin-bottom: 30px;
+  }
+  .spec-grid {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .spec-box {
+    background: #f5f5f7;
+    border: 1px solid rgba(0, 0, 0, 0.06);
+    border-radius: 16px;
+    padding: 16px 14px;
+    text-align: center;
+  }
+  .spec-val {
+    font-size: 24px;
+    font-weight: 800;
+    letter-spacing: -0.025em;
+    color: #0071e3;
+  }
+  .spec-lbl {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: #6e6e73;
+    margin-top: 3px;
+  }
+
+  /* Scene 3: Performance & Live HUD (Dark Obsidian Showcase) */
+  #scene-perf {
+    background: radial-gradient(600px 440px at 50% 15%, rgba(10, 132, 255, 0.20), transparent 72%),
+                linear-gradient(180deg, #090d16 0%, #0f172a 100%);
+    color: #f8fafc;
+  }
+  .perf-head {
+    text-align: center;
+    margin-bottom: 20px;
+  }
+  .perf-head h2 {
+    font-size: 32px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1.22;
+    margin-bottom: 8px;
+  }
+  .perf-head p {
+    font-size: 15px;
+    color: #94a3b8;
+  }
+  .hud-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    background: rgba(17, 24, 39, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    padding: 8px 14px;
+    border-radius: 99px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: #e2e8f0;
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.35);
+    margin-bottom: 16px;
+    font-variant-numeric: tabular-nums;
+  }
+  .hud-hw {
+    background: rgba(34, 197, 94, 0.20);
+    color: #4ade80;
+    border: 1px solid rgba(74, 222, 128, 0.38);
+    padding: 2px 7px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 800;
+  }
+  .mock-desktop {
+    position: relative;
+    width: 100%;
+    height: 230px;
+    border-radius: 20px;
+    background: linear-gradient(135deg, #172554 0%, #0f172a 55%, #1e1b4b 100%);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    overflow: hidden;
+    margin-bottom: 18px;
+    box-shadow: 0 20px 44px rgba(0, 0, 0, 0.45);
+  }
+  .mock-win {
+    position: absolute;
+    width: 248px;
+    height: 146px;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.95);
+    color: #1d1d1f;
+    box-shadow: 0 16px 36px rgba(0, 0, 0, 0.35);
+    overflow: hidden;
+  }
+  .mock-win-bar {
+    height: 26px;
+    background: #f1f5f9;
+    border-bottom: 1px solid #e2e8f0;
+    display: flex;
+    align-items: center;
+    padding: 0 10px;
+    gap: 6px;
+  }
+  .dot-r { width: 9px; height: 9px; border-radius: 50%; background: #ff5f56; }
+  .dot-y { width: 9px; height: 9px; border-radius: 50%; background: #ffbd2e; }
+  .dot-g { width: 9px; height: 9px; border-radius: 50%; background: #27c93f; }
+  .mock-win-body {
+    padding: 12px 14px;
+    font-size: 12px;
+    color: #475569;
+  }
+  .mock-code-bar {
+    height: 8px;
+    border-radius: 4px;
+    background: #e2e8f0;
+    margin-top: 8px;
+  }
+  .mock-cursor {
+    position: absolute;
+    width: 18px;
+    height: 24px;
+    pointer-events: none;
+    filter: drop-shadow(0 2px 4px rgba(0,0,0,0.45));
+  }
+  .perf-cards {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .perf-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 16px;
+    padding: 14px 18px;
+  }
+  .perf-row .left { font-size: 15px; font-weight: 700; color: #f1f5f9; }
+  .perf-row .sub { font-size: 12px; color: #94a3b8; margin-top: 2px; }
+  .perf-row .val { font-size: 20px; font-weight: 800; color: #38bdf8; }
+
+  /* Scene 4: Features Bento (Light Surface) */
+  #scene-features {
+    background: #f5f5f7;
+    color: #1d1d1f;
+  }
+  .sec-head {
+    text-align: center;
+    margin-bottom: 24px;
+  }
+  .sec-head h2 {
+    font-size: 32px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1.22;
+    margin-bottom: 8px;
+  }
+  .sec-head p {
+    font-size: 15px;
+    color: #6e6e73;
+  }
+  .bento-2x2 {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+  .bento-card {
+    background: #ffffff;
+    border: 1px solid rgba(0, 0, 0, 0.07);
+    border-radius: 22px;
+    padding: 20px 16px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.04);
+  }
+  .bento-ico {
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+    background: #eef5ff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 22px;
+    margin-bottom: 12px;
+  }
+  .bento-card h3 {
+    font-size: 17px;
+    font-weight: 700;
+    margin-bottom: 6px;
+    letter-spacing: -0.015em;
+  }
+  .bento-card p {
+    font-size: 13px;
+    line-height: 1.5;
+    color: #6e6e73;
+  }
+
+  /* Scene 5: Security & 3 Steps (Light Clean) */
+  #scene-security {
+    background: radial-gradient(600px 420px at 50% 15%, rgba(22, 163, 74, 0.08), transparent 70%),
+                #ffffff;
+    color: #1d1d1f;
+  }
+  .approval-card {
+    width: 100%;
+    background: #ffffff;
+    border: 1px solid rgba(0, 0, 0, 0.09);
+    border-radius: 22px;
+    padding: 18px 20px;
+    box-shadow: 0 18px 42px rgba(0, 0, 0, 0.08);
+    margin-bottom: 20px;
+  }
+  .app-top {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  .app-lock {
+    width: 42px;
+    height: 42px;
+    border-radius: 12px;
+    background: #ecfdf5;
+    color: #16a34a;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 20px;
+  }
+  .app-top h4 { font-size: 16px; font-weight: 700; }
+  .app-top p { font-size: 12.5px; color: #6e6e73; margin-top: 2px; }
+  .app-btns {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .app-btn {
+    text-align: center;
+    padding: 9px 6px;
+    border-radius: 10px;
+    font-size: 13px;
+    font-weight: 700;
+    background: #f5f5f7;
+    color: #1d1d1f;
+  }
+  .app-btn.primary {
+    background: #0071e3;
+    color: #ffffff;
+  }
+  .app-btn.trusted {
+    background: #16a34a;
+    color: #ffffff;
+  }
+  .step-list {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .step-item {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    background: #f5f5f7;
+    border-radius: 16px;
+    padding: 14px 16px;
+  }
+  .step-badge {
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    background: #1d1d1f;
+    color: #ffffff;
+    font-size: 14px;
+    font-weight: 800;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .step-item h4 { font-size: 15px; font-weight: 700; }
+  .step-item p { font-size: 12.5px; color: #6e6e73; margin-top: 2px; }
+
+  /* Scene 6: CTA & Website Preview */
+  #scene-cta {
+    background: radial-gradient(640px 520px at 50% 25%, rgba(0, 113, 227, 0.14), transparent 72%),
+                linear-gradient(180deg, #ffffff 0%, #f1f5f9 100%);
+    color: #1d1d1f;
+  }
+  .safari-card {
+    width: 100%;
+    background: #ffffff;
+    border: 1px solid rgba(0, 0, 0, 0.10);
+    border-radius: 22px;
+    overflow: hidden;
+    box-shadow: 0 24px 54px rgba(0, 0, 0, 0.10);
+    margin-bottom: 24px;
+  }
+  .safari-bar {
+    height: 36px;
+    background: #f8fafc;
+    border-bottom: 1px solid rgba(0, 0, 0, 0.07);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 14px;
+  }
+  .safari-dots { display: flex; gap: 6px; }
+  .safari-url {
+    background: #eef2f6;
+    color: #1d1d1f;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 4px 28px;
+    border-radius: 8px;
+  }
+  .safari-body {
+    padding: 26px 20px;
+    text-align: center;
+  }
+  .safari-hero-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 8px;
+  }
+  .safari-hero-row span {
+    font-size: 30px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+  }
+  .safari-sub {
+    font-size: 15px;
+    font-weight: 600;
+    color: #1d1d1f;
+    margin-bottom: 16px;
+  }
+  .safari-dl-btn {
+    display: inline-block;
+    background: #0071e3;
+    color: #ffffff;
+    font-size: 15px;
+    font-weight: 700;
+    padding: 12px 26px;
+    border-radius: 99px;
+    box-shadow: 0 10px 24px rgba(0, 113, 227, 0.28);
+  }
+  .cta-url {
+    font-size: 40px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    color: #0071e3;
+    margin-bottom: 10px;
+  }
+  .cta-meta {
+    font-size: 14.5px;
+    font-weight: 600;
+    color: #6e6e73;
+    text-align: center;
+    line-height: 1.5;
+  }
+
+  /* Bottom Subtitle Pill (Safe Zone for 9:16 social platforms) */
+  #subtitle-wrap {
+    position: absolute;
+    left: 28px;
+    right: 28px;
+    bottom: 108px;
+    display: flex;
+    justify-content: center;
+    z-index: 90;
+    pointer-events: none;
+  }
+  #subtitle-pill {
+    max-width: 460px;
+    background: rgba(15, 23, 42, 0.86);
+    color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    padding: 11px 22px;
+    border-radius: 16px;
+    font-size: 20px;
+    font-weight: 600;
+    line-height: 1.38;
+    text-align: center;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25);
+    opacity: 0;
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div id="progress-track"><div id="progress-fill"></div></div>
+
+  <div id="topbar">
+    <div id="top-brand" class="top-brand dark">
+      <svg width="22" height="22" viewBox="0 0 128 128" fill="none">
+        <rect x="8" y="8" width="112" height="112" rx="28" fill="#0A84FF"/>
+        <rect x="24" y="28" width="80" height="54" rx="10" fill="#FFFFFF" fill-opacity="0.95"/>
+        <rect x="31" y="35" width="66" height="40" rx="6" fill="#0B192C"/>
+        <path d="M40 50L52 60L64 47L77 58L88 44" stroke="#38BDF8" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="88" cy="44" r="4.5" fill="#34D399"/>
+        <rect x="55" y="82" width="18" height="10" rx="2" fill="#E5F0FF"/>
+        <rect x="42" y="92" width="44" height="6" rx="3" fill="#FFFFFF"/>
+      </svg>
+      <span>LanDesk</span>
+    </div>
+    <div id="top-tag" class="top-tag dark">desk.dayai.vip</div>
+  </div>
+
+  <!-- SCENE 1: HOOK -->
+  <section id="scene-hook" class="scene">
+    <div class="scene-inner">
+      <div class="hook-kicker">痛点终结 · 局域网 Mac 互控</div>
+      <h1 class="hook-title">家里有两台 Mac<br>为什么还要<span>又卡又开会员？</span></h1>
+      <div class="hook-rig">
+        <div class="mac-pair">
+          <div class="mac-node">
+            <div class="ico">🖥️</div>
+            <div class="lbl">Mac mini</div>
+            <div class="sub">主力性能机</div>
+          </div>
+          <div class="lag-link">
+            <div class="lag-badge" id="hook-lag-badge">延迟 280 ms · 丢帧</div>
+            <div class="lag-line" id="hook-lag-line"></div>
+          </div>
+          <div class="mac-node">
+            <div class="ico">💻</div>
+            <div class="lbl">MacBook</div>
+            <div class="sub">客厅 / 卧室便携</div>
+          </div>
+        </div>
+        <div class="pain-chips">
+          <div class="pain-chip" id="pain-1">🐢 拖动窗口发虚掉帧</div>
+          <div class="pain-chip" id="pain-2">🔐 强制注册登录账号</div>
+          <div class="pain-chip" id="pain-3">💸 高帧率还要开会员</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SCENE 2: BRAND REVEAL -->
+  <section id="scene-brand" class="scene">
+    <div class="scene-inner">
+      <div class="brand-pill" id="b-pill">
+        <span class="green-dot"></span>
+        <span>v2.0.0 开源免费 · MIT · 零登录零中转</span>
+      </div>
+      <div class="brand-icon-wrap" id="b-icon">
+        <svg width="104" height="104" viewBox="0 0 128 128" fill="none">
+          <defs>
+            <linearGradient id="bg2" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#0A84FF"/>
+              <stop offset="100%" stop-color="#0051B3"/>
+            </linearGradient>
+          </defs>
+          <rect width="128" height="128" fill="url(#bg2)"/>
+          <rect x="24" y="28" width="80" height="54" rx="10" fill="#FFFFFF" fill-opacity="0.96"/>
+          <rect x="31" y="35" width="66" height="40" rx="6" fill="#0B192C"/>
+          <path d="M40 50L52 60L64 47L77 58L88 44" stroke="#38BDF8" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="88" cy="44" r="3.5" fill="#34D399"/>
+          <rect x="55" y="82" width="18" height="10" rx="2" fill="#E5F0FF"/>
+          <rect x="42" y="92" width="44" height="6" rx="3" fill="#FFFFFF"/>
+        </svg>
+      </div>
+      <div class="brand-name" id="b-title">LanDesk</div>
+      <div class="brand-cat" id="b-cat">macOS 局域网原生远程桌面</div>
+      <p class="brand-desc" id="b-desc">把局域网内的另一台 Mac，变得像本机一样丝滑。</p>
+      <div class="spec-grid">
+        <div class="spec-box" id="sp-1"><div class="spec-val">&lt; 5 ms</div><div class="spec-lbl">局域网极低延迟</div></div>
+        <div class="spec-box" id="sp-2"><div class="spec-val">60 fps</div><div class="spec-lbl">硬编硬解零缓冲</div></div>
+        <div class="spec-box" id="sp-3"><div class="spec-val">TLS 1.2</div><div class="spec-lbl">AES-128-GCM 加密</div></div>
+        <div class="spec-box" id="sp-4"><div class="spec-val">macOS 11+</div><div class="spec-lbl">Intel &amp; M 系通用</div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SCENE 3: PERFORMANCE & HUD -->
+  <section id="scene-perf" class="scene">
+    <div class="scene-inner">
+      <div class="perf-head">
+        <h2>全链路苹果原生渲染<br>老 Mac 也能满帧清凉</h2>
+        <p>VideoToolbox + IOSurface 零拷贝直出</p>
+      </div>
+      <div class="hud-pill" id="hud-pill">
+        <span>🔒 mac-mini.local</span>
+        <span>|</span>
+        <span id="hud-ms">3 ms</span>
+        <span>|</span>
+        <span>60 fps</span>
+        <span>|</span>
+        <span id="hud-mbps">24.2 Mbps</span>
+        <span class="hud-hw">HW 硬解</span>
+      </div>
+      <div class="mock-desktop">
+        <div class="mock-win" id="mock-win">
+          <div class="mock-win-bar">
+            <span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span>
+          </div>
+          <div class="mock-win-body">
+            <strong>Xcode · Build Succeeded</strong>
+            <div class="mock-code-bar" style="width: 82%; background:#bfdbfe;"></div>
+            <div class="mock-code-bar" style="width: 64%;"></div>
+            <div class="mock-code-bar" style="width: 75%;"></div>
+            <div class="mock-code-bar" style="width: 50%; background:#bbf7d0;"></div>
+          </div>
+        </div>
+        <svg class="mock-cursor" id="mock-cursor" viewBox="0 0 18 24" fill="none">
+          <path d="M2 2L16 12L9.5 13.5L12.5 21L9.5 22L6.5 14.5L2 18V2Z" fill="#ffffff" stroke="#0f172a" stroke-width="1.5"/>
+        </svg>
+      </div>
+      <div class="perf-cards">
+        <div class="perf-row" id="pr-1">
+          <div><div class="left">IOSurface NV12 零缓冲直出</div><div class="sub">消除队列堆积，跟手不发烫</div></div>
+          <div class="val">60 fps</div>
+        </div>
+        <div class="perf-row" id="pr-2">
+          <div><div class="left">Hardware H.264 硬编硬解</div><div class="sub">兼容 2014 Intel MacBook Pro</div></div>
+          <div class="val">&lt; 5 ms</div>
+        </div>
+        <div class="perf-row" id="pr-3">
+          <div><div class="left">智能码率封顶控制</div><div class="sub">15–50 Mbps 可调，静音门限省电</div></div>
+          <div class="val">清凉</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SCENE 4: FEATURES BENTO -->
+  <section id="scene-features" class="scene">
+    <div class="scene-inner">
+      <div class="sec-head">
+        <h2>像坐在主机前一样自然</h2>
+        <p>每一个原生交互细节，都为你还原苹果生态手感</p>
+      </div>
+      <div class="bento-2x2">
+        <div class="bento-card" id="bt-1">
+          <div class="bento-ico">🖥️</div>
+          <h3>Retina 虚拟屏</h3>
+          <p>自动匹配主控端比例并镜像 Dock，无黑边不发虚</p>
+        </div>
+        <div class="bento-card" id="bt-2">
+          <div class="bento-ico">👆</div>
+          <h3>苹果触摸板手势</h3>
+          <p>双指高帧惯性滚动、捏合缩放、⌘⇥ 快捷键穿透</p>
+        </div>
+        <div class="bento-card" id="bt-3">
+          <div class="bento-ico">🔊</div>
+          <h3>48kHz 系统声音</h3>
+          <p>实时同步主机系统音频，无声自动休眠更省电</p>
+        </div>
+        <div class="bento-card" id="bt-4">
+          <div class="bento-ico">📁</div>
+          <h3>拖拽秒传文件</h3>
+          <p>图文双向剪贴板，拖入文件经 SHA-256 校验保存</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SCENE 5: SECURITY & QUICKSTART -->
+  <section id="scene-security" class="scene">
+    <div class="scene-inner">
+      <div class="sec-head">
+        <h2>局域网 TLS 加密<br>AirDrop 式信任审批</h2>
+        <p>不经过任何第三方服务器，3 步即刻开启</p>
+      </div>
+      <div class="approval-card" id="sec-card">
+        <div class="app-top">
+          <div class="app-lock">🔒</div>
+          <div>
+            <h4>MacBook Pro 请求远程控制</h4>
+            <p>TLS 1.2 AES-128-GCM 加密 · 局域网直连</p>
+          </div>
+        </div>
+        <div class="app-btns">
+          <div class="app-btn">拒绝</div>
+          <div class="app-btn">允许一次</div>
+          <div class="app-btn primary" id="sec-trust-btn">始终信任</div>
+        </div>
+      </div>
+      <div class="step-list">
+        <div class="step-item" id="st-1">
+          <div class="step-badge">1</div>
+          <div><h4>被控端开启 LanDeskHost</h4><p>菜单栏展示 6 位配对码，还支持局域网浏览器快传客户端</p></div>
+        </div>
+        <div class="step-item" id="st-2">
+          <div class="step-badge">2</div>
+          <div><h4>主控端 Bonjour 自动发现</h4><p>打开 LanDeskClient 一键连接，确认信任后免密秒连</p></div>
+        </div>
+        <div class="step-item" id="st-3">
+          <div class="step-badge">3</div>
+          <div><h4>顶部呼出实时工具栏</h4><p>随时切换码率、虚拟屏、多显示器与快捷键穿透</p></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SCENE 6: CTA -->
+  <section id="scene-cta" class="scene">
+    <div class="scene-inner">
+      <div class="safari-card" id="cta-card">
+        <div class="safari-bar">
+          <div class="safari-dots"><span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span></div>
+          <div class="safari-url">🔒 desk.dayai.vip</div>
+          <div style="width:36px"></div>
+        </div>
+        <div class="safari-body">
+          <div class="safari-hero-row">
+            <svg width="36" height="36" viewBox="0 0 128 128" fill="none">
+              <rect x="4" y="4" width="120" height="120" rx="28" fill="#0A84FF"/>
+              <rect x="24" y="28" width="80" height="54" rx="10" fill="#FFFFFF" fill-opacity="0.95"/>
+              <rect x="31" y="35" width="66" height="40" rx="6" fill="#0B192C"/>
+              <path d="M40 50L52 60L64 47L77 58L88 44" stroke="#38BDF8" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+              <circle cx="88" cy="44" r="3.5" fill="#34D399"/>
+              <rect x="55" y="82" width="18" height="10" rx="2" fill="#E5F0FF"/>
+              <rect x="42" y="92" width="44" height="6" rx="3" fill="#FFFFFF"/>
+            </svg>
+            <span>LanDesk</span>
+          </div>
+          <div class="safari-sub">macOS 局域网原生远程桌面</div>
+          <div class="safari-dl-btn" id="cta-btn">下载双端合一镜像 (.dmg)</div>
+        </div>
+      </div>
+      <div class="cta-url" id="cta-url">desk.dayai.vip</div>
+      <div class="cta-meta" id="cta-meta">
+        仅 3.6 MB · 免费开源（MIT）· 支持 macOS 11+ ~ 最新版<br>
+        欢迎点赞收藏，分享给同样用 Mac 的朋友
+      </div>
+    </div>
+  </section>
+
+  <!-- SAFE-ZONE SUBTITLE -->
+  <div id="subtitle-wrap">
+    <div id="subtitle-pill"></div>
+  </div>
+</div>
+
+<script>
+  let TL = null;
+
+  function clamp(v, min, max) {
+    return v < min ? min : (v > max ? max : v);
+  }
+  function easeOutCubic(x) {
+    const t = clamp(x, 0, 1);
+    return 1 - Math.pow(1 - t, 3);
+  }
+  function springReveal(el, localT, delay, dur = 0.42, dy = 20, baseScale = 0.96) {
+    const p = easeOutCubic((localT - delay) / dur);
+    el.style.opacity = p.toFixed(4);
+    const y = dy * (1 - p);
+    const s = baseScale + (1 - baseScale) * p;
+    el.style.transform = `translate3d(0, ${y.toFixed(2)}px, 0) scale(${s.toFixed(4)})`;
+  }
+
+  window.setTimeline = function(data) {
+    TL = data;
+  };
+
+  window.seekTo = function(t) {
+    if (!TL) return;
+    const total = TL.totalDuration;
+    document.getElementById('progress-fill').style.width = `${clamp(t / total, 0, 1) * 100}%`;
+
+    // Find active scene (with 0.30s smooth crossfade)
+    let activeIdx = 0;
+    for (let i = 0; i < TL.scenes.length; i++) {
+      if (t >= TL.scenes[i].start) activeIdx = i;
+    }
+
+    const isDark = (activeIdx === 0 || activeIdx === 2);
+    const tb = document.getElementById('top-brand');
+    const tt = document.getElementById('top-tag');
+    tb.className = 'top-brand ' + (isDark ? 'dark' : 'light');
+    tt.className = 'top-tag ' + (isDark ? 'dark' : 'light');
+
+    const sceneEls = [
+      document.getElementById('scene-hook'),
+      document.getElementById('scene-brand'),
+      document.getElementById('scene-perf'),
+      document.getElementById('scene-features'),
+      document.getElementById('scene-security'),
+      document.getElementById('scene-cta'),
+    ];
+
+    const fade = 0.32;
+    for (let i = 0; i < TL.scenes.length; i++) {
+      const sc = TL.scenes[i];
+      const el = sceneEls[i];
+      let alpha = 0;
+      if (t >= sc.start - fade && t <= sc.end + fade) {
+        if (i === 0 && t < fade) {
+          alpha = 1;
+        } else if (t < sc.start + fade) {
+          alpha = clamp((t - (sc.start - fade)) / (fade * 2), 0, 1);
+        } else if (i < TL.scenes.length - 1 && t > sc.end - fade) {
+          alpha = clamp(((sc.end + fade) - t) / (fade * 2), 0, 1);
+        } else {
+          alpha = 1;
+        }
+      }
+      el.style.opacity = alpha.toFixed(4);
+      el.style.zIndex = (i === activeIdx) ? 20 : 10;
+
+      if (alpha > 0.01) {
+        const lt = Math.max(0, t - sc.start);
+        const dur = sc.end - sc.start;
+        animateScene(i, lt, dur, t);
+      }
+    }
+
+    // Active subtitle lookup
+    let subText = '';
+    for (const sc of TL.scenes) {
+      for (const sub of sc.subtitles) {
+        if (t >= sub.start && t <= sub.end) {
+          subText = sub.text;
+          break;
+        }
+      }
+      if (subText) break;
+    }
+    const subEl = document.getElementById('subtitle-pill');
+    if (subText) {
+      subEl.textContent = subText;
+      subEl.style.opacity = '1';
+    } else {
+      subEl.style.opacity = '0';
+    }
+  };
+
+  function animateScene(idx, lt, dur, absT) {
+    if (idx === 0) {
+      // Hook jittering lag & chips pop
+      const j = Math.sin(absT * 18) * 3;
+      document.getElementById('hook-lag-line').style.transform = `translate3d(${j.toFixed(1)}px, 0, 0)`;
+      const ms = 240 + Math.round(Math.sin(absT * 7) * 55 + 55);
+      document.getElementById('hook-lag-badge').textContent = `延迟 ${ms} ms · 丢帧`;
+      springReveal(document.getElementById('pain-1'), lt, 0.35, 0.38, 14, 0.94);
+      springReveal(document.getElementById('pain-2'), lt, 1.35, 0.38, 14, 0.94);
+      springReveal(document.getElementById('pain-3'), lt, 2.35, 0.38, 14, 0.94);
+    } else if (idx === 1) {
+      springReveal(document.getElementById('b-pill'), lt, 0.05, 0.38, 12, 0.96);
+      springReveal(document.getElementById('b-icon'), lt, 0.15, 0.42, 18, 0.88);
+      springReveal(document.getElementById('b-title'), lt, 0.28, 0.40, 16, 0.95);
+      springReveal(document.getElementById('b-cat'), lt, 0.45, 0.40, 14, 0.96);
+      springReveal(document.getElementById('b-desc'), lt, 0.65, 0.40, 14, 0.97);
+      springReveal(document.getElementById('sp-1'), lt, 1.15, 0.38, 16, 0.94);
+      springReveal(document.getElementById('sp-2'), lt, 1.35, 0.38, 16, 0.94);
+      springReveal(document.getElementById('sp-3'), lt, 1.55, 0.38, 16, 0.94);
+      springReveal(document.getElementById('sp-4'), lt, 1.75, 0.38, 16, 0.94);
+    } else if (idx === 2) {
+      // Live smooth window drag inside mock desktop
+      const wx = 118 + Math.sin(lt * 1.45) * 86;
+      const wy = 40 + Math.cos(lt * 2.1) * 18;
+      document.getElementById('mock-win').style.transform = `translate3d(${wx.toFixed(2)}px, ${wy.toFixed(2)}px, 0)`;
+      document.getElementById('mock-cursor').style.transform = `translate3d(${(wx + 128).toFixed(2)}px, ${(wy + 11).toFixed(2)}px, 0)`;
+      const ms = 2 + Math.round((Math.sin(absT * 3.2) + 1) * 0.8);
+      const mbps = (23.8 + Math.sin(absT * 2.4) * 1.6).toFixed(1);
+      document.getElementById('hud-ms').textContent = `${ms} ms`;
+      document.getElementById('hud-mbps').textContent = `${mbps} Mbps`;
+      springReveal(document.getElementById('hud-pill'), lt, 0.1, 0.40, 12, 0.95);
+      springReveal(document.getElementById('pr-1'), lt, 0.8, 0.40, 16, 0.96);
+      springReveal(document.getElementById('pr-2'), lt, 2.2, 0.40, 16, 0.96);
+      springReveal(document.getElementById('pr-3'), lt, 4.2, 0.40, 16, 0.96);
+    } else if (idx === 3) {
+      springReveal(document.getElementById('bt-1'), lt, 0.20, 0.42, 18, 0.93);
+      springReveal(document.getElementById('bt-2'), lt, 1.80, 0.42, 18, 0.93);
+      springReveal(document.getElementById('bt-3'), lt, 3.60, 0.42, 18, 0.93);
+      springReveal(document.getElementById('bt-4'), lt, 5.20, 0.42, 18, 0.93);
+    } else if (idx === 4) {
+      springReveal(document.getElementById('sec-card'), lt, 0.15, 0.42, 16, 0.95);
+      const btn = document.getElementById('sec-trust-btn');
+      if (lt >= 2.25) {
+        btn.className = 'app-btn trusted';
+        btn.textContent = '✓ 已信任该设备';
+      } else {
+        btn.className = 'app-btn primary';
+        btn.textContent = '始终信任';
+      }
+      springReveal(document.getElementById('st-1'), lt, 1.2, 0.40, 14, 0.96);
+      springReveal(document.getElementById('st-2'), lt, 2.6, 0.40, 14, 0.96);
+      springReveal(document.getElementById('st-3'), lt, 4.0, 0.40, 14, 0.96);
+    } else if (idx === 5) {
+      springReveal(document.getElementById('cta-card'), lt, 0.10, 0.45, 18, 0.95);
+      springReveal(document.getElementById('cta-url'), lt, 0.45, 0.42, 14, 0.94);
+      springReveal(document.getElementById('cta-meta'), lt, 0.85, 0.42, 14, 0.96);
+      const pulse = 1 + Math.sin(lt * 5.0) * 0.03;
+      document.getElementById('cta-btn').style.transform = `scale(${pulse.toFixed(4)})`;
+    }
+  }
+</script>
+</body>
+</html>
