@@ -826,11 +826,13 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
 }
 
 - (void)updateTelemetryText {
-    self.hudTelemetry.stringValue = [NSString stringWithFormat:@"🔒 %@ | %.0f ms | %d fps | %.1f Mbps",
+    NSString *decTag = self.videoView.usingHardwareDecode ? @"HW" : @"SW";
+    self.hudTelemetry.stringValue = [NSString stringWithFormat:@"🔒 %@ | %.0f ms | %d fps | %.1f Mbps | %@",
                                      self.remoteHostName ?: @"远程 Mac",
                                      self.currentRttMs,
                                      self.currentFps,
-                                     self.currentMbps];
+                                     self.currentMbps,
+                                     decTag];
 }
 
 - (void)refreshHudButtons {

@@ -131,7 +131,6 @@ final class VideoEncoder {
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: 0.92))
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
@@ -147,8 +146,10 @@ final class VideoEncoder {
     private func applyRatePropertiesLocked() {
         guard let sess = session else { return }
         let bps = bitrateMbps * 1_000_000
+        let maxBytesPerSec = max(500_000, Int(Double(bps) / 8.0 * 1.35))
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bps))
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_DataRateLimits, value: [maxBytesPerSec, 1.0] as CFArray)
     }
 
     private func handleEncodedSample(_ sampleBuffer: CMSampleBuffer, tsMs: UInt32) {

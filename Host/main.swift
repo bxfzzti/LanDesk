@@ -31,9 +31,9 @@ private func runHostComponentSelfTests(h264OutPath: String) -> Int32 {
             encodeSem.signal()
         }
     }
-    encoder.configure(width: 1280, height: 800, fps: 60, bitrateMbps: 25)
+    encoder.configure(width: 1280, height: 800, fps: 60, bitrateMbps: 15)
 
-    for idx in 0..<3 {
+    for idx in 0..<10 {
         var pb: CVPixelBuffer?
         let attrs: [String: Any] = [
             kCVPixelBufferIOSurfacePropertiesKey as String: [:]
@@ -51,7 +51,7 @@ private func runHostComponentSelfTests(h264OutPath: String) -> Int32 {
             CVPixelBufferLockBaseAddress(pixelBuf, [])
             if let yPlane = CVPixelBufferGetBaseAddressOfPlane(pixelBuf, 0) {
                 let yStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuf, 0)
-                memset(yPlane, Int32(40 + idx * 30), yStride * 800)
+                memset(yPlane, Int32((40 + idx * 25) & 0xFF), yStride * 800)
             }
             if let uvPlane = CVPixelBufferGetBaseAddressOfPlane(pixelBuf, 1) {
                 let uvStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuf, 1)
@@ -73,6 +73,8 @@ private func runHostComponentSelfTests(h264OutPath: String) -> Int32 {
 
     assertHost(cfgData != nil && cfgData!.count >= 10, "VideoEncoder must emit H.264 SPS/PPS config")
     assertHost(frames.count >= 2 && frames[0].isKey && frames[0].data.count > 100, "VideoEncoder must emit IDR keyframe")
+    let avgFrameKB = frames.reduce(0) { $0 + $1.data.count } / max(1, frames.count) / 1024
+    assertHost(avgFrameKB < 250, "VideoEncoder bitrate must remain bounded (< 250 KB/frame)")
 
     // Write [4B cfgLen][cfgData][4B idrLen][idrData] so Client LDVideoView decodes real Host output
     if !h264OutPath.isEmpty, let cfg = cfgData {
@@ -85,7 +87,19 @@ private func runHostComponentSelfTests(h264OutPath: String) -> Int32 {
         blob.append(frames[0].data)
         try? blob.write(to: URL(fileURLWithPath: h264OutPath))
     }
-    print("PASS: Host VideoEncoder real H.264 hardware encode (cfg=\(cfgData!.count)B, idr=\(frames[0].data.count)B)")
+    print("PASS: Host VideoEncoder real H.264 hardware encode (cfg=\(cfgData!.count)B, idr=\(frames[0].data.count)B, avg=\(avgFrameKB)KB)")
+
+    // 1b. Audio Silence Gate Verification
+    let silentPcm = Data(count: 3840)
+    assertHost(ScreenCaptureManager.isSilentPCM(silentPcm), "zero PCM buffer must be detected as silence")
+    var noisyPcm = Data(count: 3840)
+    noisyPcm.withUnsafeMutableBytes { raw in
+        if let ptr = raw.bindMemory(to: Int16.self).baseAddress {
+            ptr[10] = 600
+        }
+    }
+    assertHost(!ScreenCaptureManager.isSilentPCM(noisyPcm), "audible PCM buffer must pass silence gate")
+    print("PASS: Host ScreenCaptureManager audio silence gate verified")
 
     // 2. Real InputInjector Modifier Non-Stick Verification
     let injector = InputInjector()

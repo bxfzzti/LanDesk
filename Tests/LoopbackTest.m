@@ -196,8 +196,9 @@ static void testVideoViewInputAndDecode(NSString * _Nullable h264BlobPath) {
         while (view.videoLayer.contents == nil && [NSDate date].timeIntervalSince1970 < decDeadline.timeIntervalSince1970) {
             [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
         }
-        assertTrue(view.videoLayer.contents != nil, "VTDecompressionSession must render BGRA IOSurface onto CALayer.contents");
-        printf("PASS: End-to-End Host VideoEncoder -> Client VTDecompressionSession -> IOSurface verified\n");
+        assertTrue(view.videoLayer.contents != nil, "VTDecompressionSession must render NV12 IOSurface onto CALayer.contents");
+        printf("PASS: End-to-End Host VideoEncoder -> Client VTDecompressionSession -> NV12 IOSurface verified (decode=%s)\n",
+               view.usingHardwareDecode ? "HW" : "SW");
     }
 
     printf("PASS: Trackpad scrollWheel (all phases), mouse clickCount, & swipe regression checks\n");

@@ -10,6 +10,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL mouseControlEnabled;
 @property (nonatomic, assign) BOOL hideLocalCursor;
 @property (nonatomic, assign) BOOL fillScreen;
+@property (nonatomic, readonly) BOOL usingHardwareDecode;
 
 @property (nonatomic, copy, nullable) void (^onMousePayload)(LDMousePayload payload);
 @property (nonatomic, copy, nullable) void (^onKeyPayload)(LDKeyPayload payload);

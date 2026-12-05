@@ -58,10 +58,26 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
     private(set) var pixelWidth: Int = 1920
     private(set) var pixelHeight: Int = 1080
     private(set) var scaleFactor: Double = 1.0
+    private var silentAudioStreak: Int = 0
 
     var onVideoFrame: ((CVPixelBuffer, CMTime, UInt32) -> Void)?
     var onAudioPCM: ((Data, UInt32) -> Void)?
     var onError: ((String) -> Void)?
+
+    static func isSilentPCM(_ data: Data) -> Bool {
+        let sampleCount = data.count / MemoryLayout<Int16>.size
+        guard sampleCount > 0 else { return true }
+        return data.withUnsafeBytes { raw in
+            guard let ptr = raw.bindMemory(to: Int16.self).baseAddress else { return true }
+            for i in 0..<sampleCount {
+                let s = Int32(ptr[i])
+                if abs(s) >= 8 {
+                    return false
+                }
+            }
+            return true
+        }
+    }
 
     private func currentTimestampMs() -> UInt32 {
         let elapsed = (DispatchTime.now().uptimeNanoseconds &- startTimeNs) / 1_000_000
@@ -149,6 +165,7 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         try await newStream.startCapture()
         self.stream = newStream
+        self.silentAudioStreak = 0
         return (capW, capH, self.scaleFactor)
     }
 
@@ -243,6 +260,14 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
                     }
                 }
             }
+        }
+        if Self.isSilentPCM(pcm) {
+            silentAudioStreak += 1
+            if silentAudioStreak > 25 {
+                return
+            }
+        } else {
+            silentAudioStreak = 0
         }
         onAudioPCM?(pcm, currentTimestampMs())
     }

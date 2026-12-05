@@ -2,6 +2,7 @@
 #import <Security/Security.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <mach/mach_time.h>
+#import <stdatomic.h>
 
 @implementation LDDiscoveredHost
 @end
@@ -32,6 +33,9 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 
 @property (nonatomic, strong) NSMutableDictionary<NSString *, void (^)(BOOL, NSString *)> *fileCallbacks;
 @property (nonatomic, assign) mach_timebase_info_data_t timebaseInfo;
+@property (nonatomic, assign) atomic_int pendingDecodeFrames;
+@property (nonatomic, assign) BOOL waitingForKeyframe;
+@property (nonatomic, assign) NSTimeInterval lastDropKeyframeReqAt;
 @end
 
 @implementation LDNetworkClient
@@ -55,6 +59,7 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
         }
         _clientId = cid;
         _currentEndpointKey = @"";
+        atomic_init(&_pendingDecodeFrames, 0);
     }
     return self;
 }
@@ -236,6 +241,8 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
     self.connection = conn;
     [self.recvBuffer setLength:0];
     self.recvOffset = 0;
+    self.waitingForKeyframe = NO;
+    atomic_store(&_pendingDecodeFrames, 0);
     nw_connection_set_queue(conn, self.netQueue);
 
     if (self.connectTimeoutTimer) {
@@ -298,6 +305,8 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
     BOOL wasActive = self.isConnected || self.isAuthenticated;
     self.isConnected = NO;
     self.isAuthenticated = NO;
+    self.waitingForKeyframe = NO;
+    atomic_store(&_pendingDecodeFrames, 0);
     [self.recvBuffer setLength:0];
     self.recvOffset = 0;
 
@@ -526,8 +535,28 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
             if (self.onVideoFrame) {
                 BOOL isKey = (hdr->flags & 1) != 0;
                 uint32_t ts = hdr->timestampMs;
+                if (isKey) {
+                    self.waitingForKeyframe = NO;
+                } else if (self.waitingForKeyframe || atomic_load(&self->_pendingDecodeFrames) >= 3) {
+                    self.waitingForKeyframe = YES;
+                    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+                    if (now - self.lastDropKeyframeReqAt > 0.4) {
+                        self.lastDropKeyframeReqAt = now;
+                        NSData *req = [NSJSONSerialization dataWithJSONObject:@{@"cmd": @"requestKeyframe"} options:0 error:nil];
+                        if (req) [self sendPacketType:LDMsgControl flags:0 payload:req tsMs:0];
+                    }
+                    break;
+                }
+                atomic_fetch_add(&self->_pendingDecodeFrames, 1);
+                __weak typeof(self) weakSelf = self;
                 dispatch_async(self.videoQueue, ^{
-                    self.onVideoFrame(payload, isKey, ts);
+                    __strong typeof(weakSelf) self = weakSelf;
+                    if (self && self.onVideoFrame) {
+                        self.onVideoFrame(payload, isKey, ts);
+                    }
+                    if (self) {
+                        atomic_fetch_sub(&self->_pendingDecodeFrames, 1);
+                    }
                 });
             }
             break;

@@ -21,6 +21,7 @@
 @property (nonatomic, assign) CGFloat magnifyAccum;
 @property (nonatomic, assign) BOOL mouseInside;
 @property (nonatomic, assign) BOOL cursorHiddenByView;
+@property (nonatomic, assign, readwrite) BOOL usingHardwareDecode;
 
 - (void)presentDecodedImageBuffer:(CVImageBufferRef)imageBuffer;
 @end
@@ -249,7 +250,7 @@ static void LDDecodeOutputCallback(
                 (__bridge NSString *)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES
             };
             NSDictionary *destAttrs = @{
-                (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+                (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
                 (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{}
             };
             VTDecompressionOutputCallbackRecord cb = {
@@ -267,6 +268,13 @@ static void LDDecodeOutputCallback(
             );
             if (cst == noErr && sess) {
                 VTSessionSetProperty(sess, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+                CFBooleanRef hwProp = NULL;
+                if (VTSessionCopyProperty(sess, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, kCFAllocatorDefault, &hwProp) == noErr && hwProp) {
+                    self.usingHardwareDecode = (hwProp == kCFBooleanTrue);
+                    CFRelease(hwProp);
+                } else {
+                    self.usingHardwareDecode = NO;
+                }
                 self.decodeSession = sess;
             }
         }

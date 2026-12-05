@@ -699,6 +699,7 @@ final class HostServer {
         private var recvBuffer = Data()
         private var recvOffset = 0
         private var pendingVideoWrites = 0
+        private var pendingVideoBytes = 0
         private var waitingForKeyframe = false
         private var closed = false
 
@@ -741,7 +742,7 @@ final class HostServer {
                     if self.waitingForKeyframe {
                         return
                     }
-                    if self.pendingVideoWrites >= 8 {
+                    if self.pendingVideoWrites >= 3 || self.pendingVideoBytes >= 1_500_000 {
                         self.waitingForKeyframe = true
                         self.onNeedKeyframe?()
                         return
@@ -755,13 +756,16 @@ final class HostServer {
                         payload.copyBytes(to: ptr.advanced(by: Int(LD_HEADER_SIZE)), count: payload.count)
                     }
                 }
+                let packetBytes = packet.count
                 if isVideoPacket {
                     self.pendingVideoWrites += 1
+                    self.pendingVideoBytes += packetBytes
                 }
                 self.connection.send(content: packet, completion: .contentProcessed { [weak sess = self] err in
                     sess?.queue.async {
                         if isVideoPacket {
                             sess?.pendingVideoWrites = max(0, (sess?.pendingVideoWrites ?? 1) - 1)
+                            sess?.pendingVideoBytes = max(0, (sess?.pendingVideoBytes ?? packetBytes) - packetBytes)
                         }
                         if err != nil {
                             sess?.close()
