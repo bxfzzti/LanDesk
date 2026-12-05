@@ -124,21 +124,21 @@ a {
 
 .hero-title {
   margin: 0 auto 14px;
-  display: inline-flex;
+  display: flex;
   align-items: center;
   justify-content: center;
-  gap: 16px;
-  font-size: clamp(42px, 6vw, 66px);
-  line-height: 1.05;
+  gap: 14px;
+  font-size: clamp(38px, 5vw, 56px);
+  line-height: 1.08;
   letter-spacing: -0.035em;
   font-weight: 700;
 }
 
 .hero-logo {
-  width: clamp(44px, 5.8vw, 62px);
-  height: clamp(44px, 5.8vw, 62px);
-  border-radius: 22%;
-  box-shadow: 0 10px 24px rgba(0, 113, 227, 0.22);
+  width: 52px;
+  height: 52px;
+  border-radius: 13px;
+  box-shadow: 0 8px 20px rgba(0, 113, 227, 0.20);
   flex-shrink: 0;
 }
 
@@ -506,6 +506,11 @@ a {
     display: none;
   }
   .hero-title {
-    gap: 12px;
+    gap: 10px;
+  }
+  .hero-logo {
+    width: 42px;
+    height: 42px;
+    border-radius: 11px;
   }
 }
