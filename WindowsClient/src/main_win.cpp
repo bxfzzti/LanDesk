@@ -593,7 +593,7 @@ LRESULT CALLBACK VideoWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             bool caps = (GetKeyState(VK_CAPITAL) & 0x0001) != 0;
 
             LDKeyPayload kp{};
-            kp.subtype = isUp ? LDKeyUp : LDKeyDown;
+            kp.subtype = static_cast<uint8_t>(isUp ? LDKeyUp : LDKeyDown);
             kp.isRepeat = isRepeat ? 1 : 0;
             kp.keyCode = macCode;
             kp.modifiers = buildMacModifierMask(shift, ctrl, alt, win, caps, g.swapCtrlCmd);
@@ -666,7 +666,7 @@ LRESULT CALLBACK SessionWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
 
             g.hudStatus = CreateWindowW(L"STATIC", L"正在建立媒体流...",
-                                        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_END_ELLIPSIS,
+                                        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_ENDELLIPSIS,
                                         0, 0, 100, 20, hwnd, reinterpret_cast<HMENU>(IDC_HUD_STATUS), g.hInst, nullptr);
             g.hudBitrate = CreateWindowW(L"COMBOBOX", nullptr,
                                          WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
