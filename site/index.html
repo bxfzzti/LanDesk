@@ -15,7 +15,7 @@
   <meta name="twitter:description" content="零登录、零中转、TLS 加密、60fps 硬解，支持 Intel macOS 11+ 与 Apple Silicon。">
   <meta name="twitter:image" content="https://desk.dayai.vip/og.png">
   <link rel="icon" type="image/svg+xml" href="/icon.svg">
-  <link rel="stylesheet" href="/styles.css?v=3">
+  <link rel="stylesheet" href="/styles.css?v=4">
 </head>
 <body>
 
@@ -61,7 +61,7 @@
           </a>
         </div>
         <div class="hero-meta">
-          DMG 约 3.6 MB（Client 仅 977 KB）· 支持 macOS 11 Big Sur ~ 最新版 · <a href="#gatekeeper">首次安装免签名修复说明</a>
+          DMG 约 3.6 MB（macOS Client 977 KB · Windows 绿色单文件 1.1 MB）· 支持 macOS 11+ 与 Windows 10/11 · <a href="#gatekeeper">首次安装免签名修复说明</a>
         </div>
 
         <div class="stats-strip">
@@ -194,11 +194,22 @@
           <div class="dl-card">
             <div>
               <span class="dl-tag">主控端 · macOS 11+</span>
-              <h3>LanDeskClient (主控端)</h3>
+              <h3>LanDeskClient (Mac 主控端)</h3>
               <p>运行在控制方笔记本或老款 Intel Mac 上，Pure Objective-C 编写，完美兼容 macOS 11 Big Sur 及以上系统。</p>
             </div>
             <a class="btn btn-secondary" href="https://github.com/bxfzzti/LanDesk/releases/download/v2.0.0/LanDeskClient-macOS11+-Universal.zip">
-              下载 Client (.zip)
+              下载 Mac Client (.zip)
+            </a>
+          </div>
+
+          <div class="dl-card">
+            <div>
+              <span class="dl-tag">主控端 · Windows 10 / 11 x64</span>
+              <h3>LanDeskClient.exe (Windows 主控端)</h3>
+              <p>仅 1.1 MB 绿色单文件免安装！原生 Direct3D 11 + Media Foundation H.264 硬解 + WASAPI 声音，默认 Ctrl↔⌘ 互换，局域网或 Tailscale 直连家里的 Mac。</p>
+            </div>
+            <a class="btn btn-primary" href="https://github.com/bxfzzti/LanDesk/releases/download/v2.0.0/LanDeskClient-Windows-x64.zip">
+              下载 Windows 版 (.zip)
             </a>
           </div>
         </div>
@@ -265,10 +276,16 @@
               <td>ScreenCaptureKit + VideoToolbox H.264 + CGVirtualDisplay</td>
             </tr>
             <tr>
-              <td><strong>LanDeskClient（主控端）</strong></td>
+              <td><strong>LanDeskClient（Mac 主控端）</strong></td>
               <td>macOS 11 Big Sur 及以上</td>
               <td>Apple Silicon + Intel 64 位 (Universal)</td>
               <td>Objective-C + VTDecompressionSession + IOSurface + AVAudioEngine</td>
+            </tr>
+            <tr>
+              <td><strong>LanDeskClient（Windows 主控端）</strong></td>
+              <td>Windows 10 / 11 64 位</td>
+              <td>x86_64 绿色单文件（免装运行库）</td>
+              <td>Win32 + Direct3D 11 + Media Foundation 硬解 + WASAPI + mbedTLS 1.2</td>
             </tr>
             <tr>
               <td><strong>传输安全</strong></td>

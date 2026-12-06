@@ -21,9 +21,10 @@
 
 ### 1. 下载安装包
 前往 **[https://desk.dayai.vip](https://desk.dayai.vip)** 或本仓库 **[Releases 页面](https://github.com/bxfzzti/LanDesk/releases)** 下载：
-- `LanDesk-v2.0.0-macOS.dmg`（双端完整镜像，含「首次打开修复.command」）
-- `LanDeskHost-macOS14+-Universal.zip`（仅被控端）
-- `LanDeskClient-macOS11+-Universal.zip`（仅主控端）
+- `LanDesk-v2.0.0-macOS.dmg`（Mac 双端完整镜像，含「首次打开修复.command」）
+- `LanDeskHost-macOS14+-Universal.zip`（仅 Mac 被控端）
+- `LanDeskClient-macOS11+-Universal.zip`（仅 Mac 主控端）
+- `LanDeskClient-Windows-x64.zip`（**Windows 10/11 64 位主控端**，1.1 MB 绿色单文件免装运行库，支持 Direct3D 11 + Media Foundation 硬解、WASAPI 声音、Ctrl↔⌘ 互换、拖拽传文件与 mDNS 自动发现）
 
 > **关于未公证开源应用首次打开提示：**  
 > 将 App 拖入「应用程序」文件夹后，可双击镜像内的 `首次打开修复.command`，或右键 App → 打开，或在终端执行：
@@ -54,6 +55,14 @@ bash scripts/build.sh --release
 
 # 运行全套验证（Universal 架构校验、vtool 兼容检查、codesign、DMG 校验与 TLS 1.2 闭环测试）
 bash scripts/test.sh --release
+```
+
+Windows 客户端构建与单元测试（Windows 10/11 + Visual Studio / MSVC + CMake）：
+
+```powershell
+cmake -S WindowsClient -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-win --parallel
+.\build-win\LanDeskClientTests.exe
 ```
 
 ---
