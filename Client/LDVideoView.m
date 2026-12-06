@@ -2,16 +2,19 @@
 #import <CoreMedia/CoreMedia.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <CoreVideo/CoreVideo.h>
+#import <IOSurface/IOSurface.h>
 #import <QuartzCore/QuartzCore.h>
 #import <stdatomic.h>
 
 @interface LDVideoView ()
-@property (nonatomic, strong) AVSampleBufferDisplayLayer *displayLayer;
+@property (nonatomic, strong) CALayer *videoLayer;
 @property (nonatomic, strong) NSTextField *dropOverlay;
 @property (nonatomic, strong) NSTrackingArea *trackingArea;
 
 @property (nonatomic, assign) CMVideoFormatDescriptionRef formatDesc;
-@property (nonatomic, assign) BOOL needsKeyframe;
+@property (nonatomic, assign) VTDecompressionSessionRef decodeSession;
+@property (nonatomic, assign) IOSurfaceRef pendingSurface;
+@property (nonatomic, assign) BOOL presentScheduled;
 @property (nonatomic, assign) atomic_int frameCounter;
 @property (nonatomic, assign) atomic_uint_fast64_t byteCounter;
 @property (nonatomic, strong) NSTimer *statsTimer;
@@ -22,7 +25,24 @@
 @property (nonatomic, assign) BOOL cursorHiddenByView;
 @property (nonatomic, assign, readwrite) BOOL usingHardwareDecode;
 @property (nonatomic, assign) uint64_t lastSentModifiers;
+
+- (void)presentDecodedImageBuffer:(CVImageBufferRef)imageBuffer;
 @end
+
+static void LDDecodeOutputCallback(
+    void *decompressionOutputRefCon,
+    void *sourceFrameRefCon,
+    OSStatus status,
+    VTDecodeInfoFlags infoFlags,
+    CVImageBufferRef imageBuffer,
+    CMTime presentationTimeStamp,
+    CMTime presentationDuration
+) {
+    if (status != noErr || !imageBuffer) return;
+    LDVideoView *view = (__bridge LDVideoView *)decompressionOutputRefCon;
+    if (!view) return;
+    [view presentDecodedImageBuffer:imageBuffer];
+}
 
 @implementation LDVideoView
 
@@ -31,19 +51,21 @@
     if (self) {
         _remoteResolution = CGSizeMake(1920, 1080);
         _mouseControlEnabled = YES;
-        _needsKeyframe = YES;
-        _usingHardwareDecode = VTIsHardwareDecodeSupported(kCMVideoCodecType_H264);
 
         self.focusRingType = NSFocusRingTypeNone;
         self.allowedTouchTypes = NSTouchTypeMaskIndirect;
         self.wantsLayer = YES;
         self.layer = [CALayer layer];
+        self.layer.opaque = YES;
         self.layer.backgroundColor = NSColor.blackColor.CGColor;
 
-        _displayLayer = [AVSampleBufferDisplayLayer layer];
-        _displayLayer.videoGravity = AVLayerVideoGravityResizeAspect;
-        _displayLayer.backgroundColor = NSColor.blackColor.CGColor;
-        [self.layer addSublayer:_displayLayer];
+        _videoLayer = [CALayer layer];
+        _videoLayer.opaque = YES;
+        _videoLayer.contentsGravity = kCAGravityResizeAspect;
+        _videoLayer.backgroundColor = NSColor.blackColor.CGColor;
+        _videoLayer.magnificationFilter = kCAFilterLinear;
+        _videoLayer.minificationFilter = kCAFilterTrilinear;
+        [self.layer addSublayer:_videoLayer];
 
         _dropOverlay = [NSTextField labelWithString:@"松开鼠标，直接把文件传到远程 Mac（下载/LanDesk Transfers）"];
         _dropOverlay.font = [NSFont systemFontOfSize:16 weight:NSFontWeightSemibold];
@@ -76,8 +98,17 @@
 - (void)dealloc {
     [self forceUnhideCursor];
     [_statsTimer invalidate];
-    [self flushDisplayLayer];
     @synchronized(self) {
+        if (_pendingSurface) {
+            CFRelease(_pendingSurface);
+            _pendingSurface = NULL;
+        }
+        _presentScheduled = NO;
+        if (_decodeSession) {
+            VTDecompressionSessionInvalidate(_decodeSession);
+            CFRelease(_decodeSession);
+            _decodeSession = NULL;
+        }
         if (_formatDesc) {
             CFRelease(_formatDesc);
             _formatDesc = NULL;
@@ -97,7 +128,7 @@
     _fillScreen = fillScreen;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    self.displayLayer.videoGravity = fillScreen ? AVLayerVideoGravityResize : AVLayerVideoGravityResizeAspect;
+    self.videoLayer.contentsGravity = fillScreen ? kCAGravityResize : kCAGravityResizeAspect;
     [CATransaction commit];
 }
 
@@ -170,7 +201,8 @@
     if (scale < 1.0) scale = 1.0;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    self.displayLayer.contentsScale = scale;
+    self.layer.contentsScale = scale;
+    self.videoLayer.contentsScale = scale;
     [CATransaction commit];
 }
 
@@ -178,7 +210,7 @@
     [super layout];
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    self.displayLayer.frame = self.bounds;
+    self.videoLayer.frame = self.bounds;
     [CATransaction commit];
 
     NSRect b = self.bounds;
@@ -196,39 +228,7 @@
     [self addTrackingArea:self.trackingArea];
 }
 
-#pragma mark - Zero-Copy AVSampleBufferDisplayLayer Hardware Overlay
-
-- (AVQueuedSampleBufferRenderingStatus)rendererStatus {
-    if (@available(macOS 14.0, *)) {
-        return self.displayLayer.sampleBufferRenderer.status;
-    }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    return self.displayLayer.status;
-#pragma clang diagnostic pop
-}
-
-- (void)flushDisplayLayer {
-    if (@available(macOS 14.0, *)) {
-        [self.displayLayer.sampleBufferRenderer flush];
-        return;
-    }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    [self.displayLayer flush];
-#pragma clang diagnostic pop
-}
-
-- (void)enqueueSampleBufferOnLayer:(CMSampleBufferRef)sampleBuf {
-    if (@available(macOS 14.0, *)) {
-        [self.displayLayer.sampleBufferRenderer enqueueSampleBuffer:sampleBuf];
-        return;
-    }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    [self.displayLayer enqueueSampleBuffer:sampleBuf];
-#pragma clang diagnostic pop
-}
+#pragma mark - Zero-Buffer VTDecompressionSession -> IOSurface Renderer
 
 - (void)applyVideoConfig:(NSData *)configData {
     const uint8_t *bytes = (const uint8_t *)configData.bytes;
@@ -256,25 +256,56 @@
     );
     if (st != noErr || !newDesc) return;
 
-    CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(newDesc);
-    BOOL needFlush = NO;
     @synchronized(self) {
-        if (self.formatDesc && CMFormatDescriptionEqual(self.formatDesc, newDesc)) {
-            CFRelease(newDesc);
+        if (self.decodeSession && VTDecompressionSessionCanAcceptFormatDescription(self.decodeSession, newDesc)) {
+            if (self.formatDesc) CFRelease(self.formatDesc);
+            self.formatDesc = newDesc;
         } else {
+            if (self.decodeSession) {
+                VTDecompressionSessionInvalidate(self.decodeSession);
+                CFRelease(self.decodeSession);
+                self.decodeSession = NULL;
+            }
             if (self.formatDesc) {
                 CFRelease(self.formatDesc);
             }
             self.formatDesc = newDesc;
-            self.needsKeyframe = YES;
-            needFlush = YES;
+
+            NSDictionary *decoderSpec = @{
+                (__bridge NSString *)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES
+            };
+            NSDictionary *destAttrs = @{
+                (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+                (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{}
+            };
+            VTDecompressionOutputCallbackRecord cb = {
+                .decompressionOutputCallback = LDDecodeOutputCallback,
+                .decompressionOutputRefCon = (__bridge void *)self
+            };
+            VTDecompressionSessionRef sess = NULL;
+            OSStatus cst = VTDecompressionSessionCreate(
+                kCFAllocatorDefault,
+                newDesc,
+                (__bridge CFDictionaryRef)decoderSpec,
+                (__bridge CFDictionaryRef)destAttrs,
+                &cb,
+                &sess
+            );
+            if (cst == noErr && sess) {
+                VTSessionSetProperty(sess, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+                CFBooleanRef hwProp = NULL;
+                if (VTSessionCopyProperty(sess, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, kCFAllocatorDefault, &hwProp) == noErr && hwProp) {
+                    self.usingHardwareDecode = (hwProp == kCFBooleanTrue);
+                    CFRelease(hwProp);
+                } else {
+                    self.usingHardwareDecode = NO;
+                }
+                self.decodeSession = sess;
+            }
         }
     }
 
-    if (needFlush) {
-        [self flushDisplayLayer];
-    }
-
+    CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(newDesc);
     if (dims.width > 0 && dims.height > 0) {
         dispatch_async(dispatch_get_main_queue(), ^{
             self.remoteResolution = CGSizeMake(dims.width, dims.height);
@@ -284,28 +315,15 @@
 
 - (void)enqueueVideoFrame:(NSData *)frameData isKeyframe:(BOOL)isKeyframe tsMs:(uint32_t)tsMs {
     CMVideoFormatDescriptionRef fmt = NULL;
-    BOOL dropForKeyframe = NO;
+    VTDecompressionSessionRef sess = NULL;
     @synchronized(self) {
         if (self.formatDesc) fmt = (CMVideoFormatDescriptionRef)CFRetain(self.formatDesc);
-        if (isKeyframe) {
-            self.needsKeyframe = NO;
-        } else if (self.needsKeyframe) {
-            dropForKeyframe = YES;
-        }
+        if (self.decodeSession) sess = (VTDecompressionSessionRef)CFRetain(self.decodeSession);
     }
 
-    if (!fmt || !frameData.length || dropForKeyframe) {
+    if (!fmt || !sess || !frameData.length) {
         if (fmt) CFRelease(fmt);
-        [self requestKeyframeThrottled];
-        return;
-    }
-
-    if ([self rendererStatus] == AVQueuedSampleBufferRenderingStatusFailed) {
-        CFRelease(fmt);
-        [self flushDisplayLayer];
-        @synchronized(self) {
-            self.needsKeyframe = YES;
-        }
+        if (sess) CFRelease(sess);
         [self requestKeyframeThrottled];
         return;
     }
@@ -313,6 +331,7 @@
     void *copied = malloc(frameData.length);
     if (!copied) {
         CFRelease(fmt);
+        CFRelease(sess);
         return;
     }
     memcpy(copied, frameData.bytes, frameData.length);
@@ -332,6 +351,7 @@
     if (st != kCMBlockBufferNoErr || !blockBuf) {
         free(copied);
         CFRelease(fmt);
+        CFRelease(sess);
         return;
     }
 
@@ -357,29 +377,63 @@
     CFRelease(fmt);
 
     if (st != noErr || !sampleBuf) {
+        CFRelease(sess);
         return;
     }
 
-    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuf, true);
-    if (attachments && CFArrayGetCount(attachments) > 0) {
-        CFMutableDictionaryRef dict = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
-        CFDictionarySetValue(dict, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
-        CFDictionarySetValue(dict, kCMSampleAttachmentKey_DoNotDisplay, kCFBooleanFalse);
-        CFDictionarySetValue(dict, kCMSampleAttachmentKey_NotSync, isKeyframe ? kCFBooleanFalse : kCFBooleanTrue);
-    }
-
-    [self enqueueSampleBufferOnLayer:sampleBuf];
+    // Synchronous hardware decode with zero frame queue accumulation
+    OSStatus decStatus = VTDecompressionSessionDecodeFrame(sess, sampleBuf, 0, NULL, NULL);
     CFRelease(sampleBuf);
+    CFRelease(sess);
+
+    if (decStatus != noErr) {
+        [self requestKeyframeThrottled];
+        return;
+    }
 
     atomic_fetch_add(&self->_frameCounter, 1);
     atomic_fetch_add(&self->_byteCounter, (uint64_t)frameData.length);
 }
 
-- (void)flushDecoder {
+- (void)presentDecodedImageBuffer:(CVImageBufferRef)imageBuffer {
+    IOSurfaceRef surf = CVPixelBufferGetIOSurface(imageBuffer);
+    if (!surf) return;
+
+    BOOL scheduleMain = NO;
     @synchronized(self) {
-        self.needsKeyframe = YES;
+        if (self.pendingSurface) {
+            CFRelease(self.pendingSurface);
+        }
+        CFRetain(surf);
+        self.pendingSurface = surf;
+        if (!self.presentScheduled) {
+            self.presentScheduled = YES;
+            scheduleMain = YES;
+        }
     }
-    [self flushDisplayLayer];
+    if (!scheduleMain) return;
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+        IOSurfaceRef surfToShow = NULL;
+        @synchronized(self) {
+            surfToShow = self.pendingSurface;
+            self.pendingSurface = NULL;
+            self.presentScheduled = NO;
+        }
+        if (surfToShow) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            self.videoLayer.contents = (__bridge id)surfToShow;
+            [CATransaction commit];
+            CFRelease(surfToShow);
+        }
+    });
+}
+
+- (void)flushDecoder {
     [self requestKeyframeThrottled];
 }
 

@@ -8,7 +8,7 @@
 #import "../Client/LDAudioPlayer.h"
 
 @interface LDVideoView (TestInspection)
-@property (nonatomic, strong, readonly) AVSampleBufferDisplayLayer *displayLayer;
+@property (nonatomic, strong, readonly) CALayer *videoLayer;
 @end
 
 static void assertTrue(BOOL cond, const char *msg) {
@@ -212,7 +212,7 @@ static void testVideoViewInputAndDecode(NSString * _Nullable h264BlobPath) {
                    "mouseDown(modifierFlags=0) must clear stuck Command");
     }
 
-    // 4. Real Hardware AVSampleBufferDisplayLayer overlay decode check
+    // 4. Real Hardware VTDecompressionSession -> BGRA IOSurface decode check
     if (h264BlobPath.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:h264BlobPath]) {
         NSData *blob = [NSData dataWithContentsOfFile:h264BlobPath];
         assertTrue(blob.length > 8, "h264 blob valid");
@@ -226,24 +226,14 @@ static void testVideoViewInputAndDecode(NSString * _Nullable h264BlobPath) {
 
         [view applyVideoConfig:cfgData];
         [view enqueueVideoFrame:idrData isKeyframe:YES tsMs:16];
-        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.08]];
 
-        AVQueuedSampleBufferRenderingStatus rStatus;
-        NSError *rErr = nil;
-        if (@available(macOS 14.0, *)) {
-            rStatus = view.displayLayer.sampleBufferRenderer.status;
-            rErr = view.displayLayer.sampleBufferRenderer.error;
-        } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            rStatus = view.displayLayer.status;
-            rErr = view.displayLayer.error;
-#pragma clang diagnostic pop
+        NSDate *decDeadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
+        while (view.videoLayer.contents == nil && [NSDate date].timeIntervalSince1970 < decDeadline.timeIntervalSince1970) {
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
         }
-        assertTrue(rStatus != AVQueuedSampleBufferRenderingStatusFailed, "AVSampleBufferDisplayLayer status must not fail");
-        assertTrue(rErr == nil, "AVSampleBufferDisplayLayer error must be nil");
-        assertTrue(view.usingHardwareDecode == YES, "Hardware decode must be supported");
-        printf("PASS: End-to-End Host VideoEncoder -> Client AVSampleBufferDisplayLayer hardware overlay verified (decode=%s)\n",
+        assertTrue(view.videoLayer.contents != nil, "VTDecompressionSession must render BGRA sRGB IOSurface onto CALayer.contents");
+        assertTrue(view.usingHardwareDecode == YES, "Hardware decode must be active");
+        printf("PASS: End-to-End Host VideoEncoder -> Client VTDecompressionSession -> BGRA sRGB IOSurface verified (decode=%s)\n",
                view.usingHardwareDecode ? "HW" : "SW");
     }
 

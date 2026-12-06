@@ -1,39 +1,43 @@
 import Foundation
 
 enum VirtualDisplayPreset: String, CaseIterable {
-    case auto  = "auto"
-    case mbp13 = "2560x1600"
-    case mbp15 = "2880x1800"
-    case qhd   = "2560x1440"
-    case fhd   = "1920x1080"
+    case auto        = "auto"
+    case mbp13       = "2560x1600"
+    case mbp15       = "2880x1800"
+    case compact1610 = "3360x2100"
+    case qhd         = "2560x1440"
+    case fhd         = "1920x1080"
 
     var label: String {
         switch self {
-        case .auto:  return "自动匹配主控屏幕（推荐）"
-        case .mbp13: return "2560×1600 HiDPI (16:10)"
-        case .mbp15: return "2880×1800 HiDPI (16:10)"
-        case .qhd:   return "2560×1440 HiDPI (16:9)"
-        case .fhd:   return "1920×1080 (16:9)"
+        case .auto:        return "自动匹配主控屏幕（推荐）"
+        case .mbp13:       return "2560×1600 HiDPI (16:10)"
+        case .mbp15:       return "2880×1800 HiDPI (16:10)"
+        case .compact1610: return "1680×1050 HiDPI (16:10 紧凑文字)"
+        case .qhd:         return "2560×1440 HiDPI (16:9)"
+        case .fhd:         return "1920×1080 (16:9)"
         }
     }
 
     var width: Int {
         switch self {
-        case .auto:  return 2560
-        case .mbp13: return 2560
-        case .mbp15: return 2880
-        case .qhd:   return 2560
-        case .fhd:   return 1920
+        case .auto:        return 2560
+        case .mbp13:       return 2560
+        case .mbp15:       return 2880
+        case .compact1610: return 3360
+        case .qhd:         return 2560
+        case .fhd:         return 1920
         }
     }
 
     var height: Int {
         switch self {
-        case .auto:  return 1600
-        case .mbp13: return 1600
-        case .mbp15: return 1800
-        case .qhd:   return 1440
-        case .fhd:   return 1080
+        case .auto:        return 1600
+        case .mbp13:       return 1600
+        case .mbp15:       return 1800
+        case .compact1610: return 2100
+        case .qhd:         return 1440
+        case .fhd:         return 1080
         }
     }
 }
