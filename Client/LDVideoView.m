@@ -22,6 +22,7 @@
 @property (nonatomic, assign) BOOL mouseInside;
 @property (nonatomic, assign) BOOL cursorHiddenByView;
 @property (nonatomic, assign, readwrite) BOOL usingHardwareDecode;
+@property (nonatomic, assign) uint64_t lastSentModifiers;
 
 - (void)presentDecodedImageBuffer:(CVImageBufferRef)imageBuffer;
 @end
@@ -162,6 +163,19 @@ static void LDDecodeOutputCallback(
     return YES;
 }
 
+- (void)resetModifierState {
+    self.lastSentModifiers = 0;
+}
+
+- (BOOL)resignFirstResponder {
+    if (self.lastSentModifiers != 0 && self.onKeyPayload) {
+        self.lastSentModifiers = 0;
+        LDKeyPayload k = { .subtype = LDKeyFlagsChanged, .isRepeat = 0, .keyCode = 0, .modifiers = 0 };
+        self.onKeyPayload(k);
+    }
+    return [super resignFirstResponder];
+}
+
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
     [self updateLayerScale];
@@ -250,7 +264,7 @@ static void LDDecodeOutputCallback(
                 (__bridge NSString *)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES
             };
             NSDictionary *destAttrs = @{
-                (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+                (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
                 (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{}
             };
             VTDecompressionOutputCallbackRecord cb = {
@@ -458,6 +472,15 @@ static uint32_t ld_map_momentum_phase(NSEventPhase phase) {
     NSRect vr = [self fittedVideoRect];
     if (vr.size.width <= 0 || vr.size.height <= 0) return;
 
+    if (subtype == LDMouseLeftDown || subtype == LDMouseRightDown || subtype == LDMouseOtherDown) {
+        uint64_t liveMods = [self maskedModifiers:event.modifierFlags];
+        if (liveMods != self.lastSentModifiers && self.onKeyPayload) {
+            self.lastSentModifiers = liveMods;
+            LDKeyPayload syncKey = { .subtype = LDKeyFlagsChanged, .isRepeat = 0, .keyCode = 0, .modifiers = liveMods };
+            self.onKeyPayload(syncKey);
+        }
+    }
+
     float nx = (float)((loc.x - vr.origin.x) / vr.size.width);
     float ny = (float)(1.0 - (loc.y - vr.origin.y) / vr.size.height);
     if (nx < 0.0f) nx = 0.0f;
@@ -586,6 +609,7 @@ static uint32_t ld_map_momentum_phase(NSEventPhase phase) {
     k.isRepeat = 0;
     k.keyCode = event.keyCode;
     k.modifiers = [self maskedModifiers:event.modifierFlags];
+    self.lastSentModifiers = k.modifiers;
     self.onKeyPayload(k);
 }
 

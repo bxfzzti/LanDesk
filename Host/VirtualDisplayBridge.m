@@ -90,6 +90,10 @@
     ((void (*)(id, SEL, unsigned int))objc_msgSend)(descriptor, @selector(setVendorID:), 0x4C44u);
     ((void (*)(id, SEL, unsigned int))objc_msgSend)(descriptor, @selector(setProductID:), 0x1610u);
     ((void (*)(id, SEL, unsigned int))objc_msgSend)(descriptor, @selector(setSerialNum:), 0x0001u);
+    ((void (*)(id, SEL, CGPoint))objc_msgSend)(descriptor, @selector(setRedPrimary:), CGPointMake(0.6400, 0.3300));
+    ((void (*)(id, SEL, CGPoint))objc_msgSend)(descriptor, @selector(setGreenPrimary:), CGPointMake(0.3000, 0.6000));
+    ((void (*)(id, SEL, CGPoint))objc_msgSend)(descriptor, @selector(setBluePrimary:), CGPointMake(0.1500, 0.0600));
+    ((void (*)(id, SEL, CGPoint))objc_msgSend)(descriptor, @selector(setWhitePoint:), CGPointMake(0.3127, 0.3290));
 
     id display = ((id (*)(id, SEL, id))objc_msgSend)([dispCls alloc], @selector(initWithDescriptor:), descriptor);
     if (!display) return 0;

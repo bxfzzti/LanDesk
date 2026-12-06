@@ -177,6 +177,41 @@ static void testVideoViewInputAndDecode(NSString * _Nullable h264BlobPath) {
     [view keyDown:kd];
     assertTrue(keyEmitCount == 1 && lastKey.keyCode == 24 && (lastKey.modifiers & NSEventModifierFlagCommand) != 0, "keyDown emits command combo cleanly");
 
+    // 3b. Stuck Command modifier must be cleared automatically before mouseDown when modifierFlags == 0
+    {
+        CGEventRef cgFlagDown = CGEventCreateKeyboardEvent(NULL, 55, true);
+        CGEventSetType(cgFlagDown, kCGEventFlagsChanged);
+        CGEventSetFlags(cgFlagDown, kCGEventFlagMaskCommand);
+        NSEvent *fcDown = [NSEvent eventWithCGEvent:cgFlagDown];
+        CFRelease(cgFlagDown);
+        assertTrue(fcDown != nil, "synthetic flagsChanged NSEvent created");
+        [view flagsChanged:fcDown];
+        assertTrue((lastKey.modifiers & NSEventModifierFlagCommand) != 0, "flagsChanged sets Command");
+
+        NSMutableArray<NSNumber *> *order = [NSMutableArray array];
+        void (^origKey)(LDKeyPayload) = view.onKeyPayload;
+        void (^origMouse)(LDMousePayload) = view.onMousePayload;
+        view.onKeyPayload = ^(LDKeyPayload k) {
+            [order addObject:@1];
+            origKey(k);
+        };
+        view.onMousePayload = ^(LDMousePayload p) {
+            [order addObject:@2];
+            origMouse(p);
+        };
+        NSEvent *cleanClick = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                                 location:NSMakePoint(100, 100)
+                                            modifierFlags:0 timestamp:0 windowNumber:0
+                                                  context:nil eventNumber:5 clickCount:1 pressure:1.0];
+        [view mouseDown:cleanClick];
+        view.onKeyPayload = origKey;
+        view.onMousePayload = origMouse;
+        assertTrue(order.count == 2 && order[0].intValue == 1 && order[1].intValue == 2,
+                   "modifier resync must emit LDKeyFlagsChanged before LDMouseLeftDown");
+        assertTrue(lastKey.subtype == LDKeyFlagsChanged && lastKey.modifiers == 0,
+                   "mouseDown(modifierFlags=0) must clear stuck Command");
+    }
+
     // 4. Real Hardware VTDecompressionSession -> BGRA IOSurface decode check
     if (h264BlobPath.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:h264BlobPath]) {
         NSData *blob = [NSData dataWithContentsOfFile:h264BlobPath];
@@ -196,8 +231,8 @@ static void testVideoViewInputAndDecode(NSString * _Nullable h264BlobPath) {
         while (view.videoLayer.contents == nil && [NSDate date].timeIntervalSince1970 < decDeadline.timeIntervalSince1970) {
             [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
         }
-        assertTrue(view.videoLayer.contents != nil, "VTDecompressionSession must render NV12 IOSurface onto CALayer.contents");
-        printf("PASS: End-to-End Host VideoEncoder -> Client VTDecompressionSession -> NV12 IOSurface verified (decode=%s)\n",
+        assertTrue(view.videoLayer.contents != nil, "VTDecompressionSession must render BGRA sRGB IOSurface onto CALayer.contents");
+        printf("PASS: End-to-End Host VideoEncoder -> Client VTDecompressionSession -> BGRA sRGB IOSurface verified (decode=%s)\n",
                view.usingHardwareDecode ? "HW" : "SW");
     }
 

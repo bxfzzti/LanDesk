@@ -765,6 +765,7 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
 }
 
 - (void)releaseRemoteModifiers {
+    [self.videoView resetModifierState];
     LDKeyPayload k = { .subtype = LDKeyFlagsChanged, .isRepeat = 0, .keyCode = 0, .modifiers = 0 };
     [self.network sendKey:&k];
 }

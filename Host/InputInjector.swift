@@ -5,9 +5,11 @@ final class InputInjector {
     var activeDisplayID: CGDirectDisplayID = CGMainDisplayID()
     private(set) var currentModifiers: CGEventFlags = []
     private var lastCursorPoint: CGPoint?
+    private let eventSource = CGEventSource(stateID: .privateState)
+    private var pressedModifierKeyCodes: Set<CGKeyCode> = []
 
     func resetState() {
-        currentModifiers = []
+        releaseAllModifiers()
         lastCursorPoint = nil
     }
 
@@ -22,6 +24,59 @@ final class InputInjector {
 
     private func cleanFlags(_ raw: UInt64) -> CGEventFlags {
         CGEventFlags(rawValue: raw & allowedModifierMask)
+    }
+
+    private func modifierFlag(for keyCode: CGKeyCode) -> CGEventFlags? {
+        switch keyCode {
+        case 55, 54: return .maskCommand
+        case 56, 60: return .maskShift
+        case 58, 61: return .maskAlternate
+        case 59, 62: return .maskControl
+        case 63: return .maskSecondaryFn
+        case 57: return .maskAlphaShift
+        default: return nil
+        }
+    }
+
+    private func postFlagsChanged(keyCode: CGKeyCode, flags: CGEventFlags) {
+        if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: false) {
+            ev.type = .flagsChanged
+            ev.flags = flags
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func clearStuckSystemModifiers(_ sysFlags: CGEventFlags) {
+        if sysFlags.contains(.maskCommand) {
+            postFlagsChanged(keyCode: 55, flags: [])
+            postFlagsChanged(keyCode: 54, flags: [])
+        }
+        if sysFlags.contains(.maskShift) {
+            postFlagsChanged(keyCode: 56, flags: [])
+            postFlagsChanged(keyCode: 60, flags: [])
+        }
+        if sysFlags.contains(.maskAlternate) {
+            postFlagsChanged(keyCode: 58, flags: [])
+            postFlagsChanged(keyCode: 61, flags: [])
+        }
+        if sysFlags.contains(.maskControl) {
+            postFlagsChanged(keyCode: 59, flags: [])
+            postFlagsChanged(keyCode: 62, flags: [])
+        }
+    }
+
+    func releaseAllModifiers() {
+        let codes = pressedModifierKeyCodes
+        pressedModifierKeyCodes.removeAll()
+        currentModifiers = []
+        for kc in codes {
+            postFlagsChanged(keyCode: kc, flags: [])
+        }
+        let sysFlags = CGEventSource.flagsState(.combinedSessionState)
+        let stickyMask: CGEventFlags = [.maskCommand, .maskShift, .maskAlternate, .maskControl]
+        if !sysFlags.intersection(stickyMask).isEmpty {
+            clearStuckSystemModifiers(sysFlags)
+        }
     }
 
     private func mapPoint(normX: Float, normY: Float) -> CGPoint {
@@ -40,10 +95,8 @@ final class InputInjector {
         } else {
             moved = true
         }
-        if moved, let mv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
-            if !currentModifiers.isEmpty {
-                mv.flags = currentModifiers
-            }
+        if moved, let mv = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+            mv.flags = currentModifiers
             mv.post(tap: .cghidEventTap)
             lastCursorPoint = pt
         }
@@ -74,7 +127,7 @@ final class InputInjector {
             let hasPhase = (scrollPhase != 0 || momentumPhase != 0)
             if dy != 0 || dx != 0 || hasPhase {
                 if let ev = CGEvent(
-                    scrollWheelEvent2Source: nil,
+                    scrollWheelEvent2Source: eventSource,
                     units: isPrecise ? .pixel : .line,
                     wheelCount: 2,
                     wheel1: dy,
@@ -82,9 +135,7 @@ final class InputInjector {
                     wheel3: 0
                 ) {
                     ev.location = pt
-                    if !currentModifiers.isEmpty {
-                        ev.flags = currentModifiers
-                    }
+                    ev.flags = currentModifiers
                     if isPrecise {
                         ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
                         ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64(dy))
@@ -98,10 +149,8 @@ final class InputInjector {
                 }
             }
         case LDMouseMove:
-            if let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
-                if !currentModifiers.isEmpty {
-                    ev.flags = currentModifiers
-                }
+            if let ev = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+                ev.flags = currentModifiers
                 ev.post(tap: .cghidEventTap)
                 lastCursorPoint = pt
             }
@@ -132,14 +181,19 @@ final class InputInjector {
     }
 
     private func postMouse(_ type: CGEventType, button: CGMouseButton, pt: CGPoint, clickCount: Int64 = 1, rawBtn: Int64 = 0) {
-        if let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: button) {
+        if (type == .leftMouseDown || type == .rightMouseDown) && currentModifiers.isEmpty {
+            let sysFlags = CGEventSource.flagsState(.combinedSessionState)
+            let stickyMask: CGEventFlags = [.maskCommand, .maskShift, .maskAlternate, .maskControl]
+            if !sysFlags.intersection(stickyMask).isEmpty {
+                clearStuckSystemModifiers(sysFlags)
+            }
+        }
+        if let ev = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: pt, mouseButton: button) {
             ev.setIntegerValueField(.mouseEventClickState, value: clickCount)
             if button == .center && rawBtn > 0 {
                 ev.setIntegerValueField(.mouseEventButtonNumber, value: rawBtn)
             }
-            if !currentModifiers.isEmpty {
-                ev.flags = currentModifiers
-            }
+            ev.flags = currentModifiers
             ev.post(tap: .cghidEventTap)
             lastCursorPoint = pt
         }
@@ -152,7 +206,7 @@ final class InputInjector {
 
         switch subtype {
         case LDKeyDown:
-            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true) {
+            if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: true) {
                 ev.flags = flags
                 if payload.isRepeat != 0 {
                     ev.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
@@ -160,17 +214,36 @@ final class InputInjector {
                 ev.post(tap: .cghidEventTap)
             }
         case LDKeyUp:
-            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) {
+            if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: false) {
                 ev.flags = flags
                 ev.post(tap: .cghidEventTap)
             }
         case LDKeyFlagsChanged:
-            // Only physical FlagsChanged updates persistent modifier state; synthetic Cmd combos leave it intact.
-            currentModifiers = flags
-            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) {
-                ev.type = .flagsChanged
-                ev.flags = flags
-                ev.post(tap: .cghidEventTap)
+            if flags.isEmpty {
+                let alreadyReleased = pressedModifierKeyCodes.contains(keyCode)
+                releaseAllModifiers()
+                if keyCode != 0 && !alreadyReleased {
+                    postFlagsChanged(keyCode: keyCode, flags: [])
+                }
+            } else {
+                let dropped = currentModifiers.subtracting(flags)
+                currentModifiers = flags
+                for kc in Array(pressedModifierKeyCodes) {
+                    if let bit = modifierFlag(for: kc), dropped.contains(bit) {
+                        pressedModifierKeyCodes.remove(kc)
+                        postFlagsChanged(keyCode: kc, flags: flags)
+                    }
+                }
+                if keyCode != 0 {
+                    if let bit = modifierFlag(for: keyCode) {
+                        if flags.contains(bit) {
+                            pressedModifierKeyCodes.insert(keyCode)
+                        } else {
+                            pressedModifierKeyCodes.remove(keyCode)
+                        }
+                    }
+                    postFlagsChanged(keyCode: keyCode, flags: flags)
+                }
             }
         default:
             break

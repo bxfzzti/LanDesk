@@ -22,6 +22,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)applyVideoConfig:(NSData *)configData;
 - (void)enqueueVideoFrame:(NSData *)frameData isKeyframe:(BOOL)isKeyframe tsMs:(uint32_t)tsMs;
 - (void)flushDecoder;
+- (void)resetModifierState;
 
 @end
 

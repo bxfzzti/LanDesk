@@ -165,8 +165,14 @@ private func runHostComponentSelfTests(h264OutPath: String) -> Int32 {
 
     injector.handleKey(LDKeyPayload(subtype: UInt8(LDKeyFlagsChanged.rawValue), isRepeat: 0, keyCode: 55, modifiers: cmdMask))
     assertHost(injector.currentModifiers.contains(.maskCommand), "LDKeyFlagsChanged must set command modifier")
+    injector.handleKey(LDKeyPayload(subtype: UInt8(LDKeyFlagsChanged.rawValue), isRepeat: 0, keyCode: 0, modifiers: 0))
+    assertHost(injector.currentModifiers.isEmpty, "LDKeyFlagsChanged(keyCode=0, modifiers=0) must clear all modifiers")
+    injector.handleKey(LDKeyPayload(subtype: UInt8(LDKeyFlagsChanged.rawValue), isRepeat: 0, keyCode: 55, modifiers: cmdMask))
+    assertHost(injector.currentModifiers.contains(.maskCommand), "LDKeyFlagsChanged must set command modifier again")
     injector.resetState()
     assertHost(injector.currentModifiers.isEmpty, "resetState must clear all modifiers")
+    let combined = CGEventSource.flagsState(.combinedSessionState)
+    assertHost(!combined.contains(.maskCommand) && !combined.contains(.maskShift), "combinedSessionState must have no stuck Cmd/Shift after resetState")
     print("PASS: Host InputInjector modifier state non-stick verified")
 
     // 3. Real LanShareServer HTTP endpoints (/ , /update.sh , /LanDeskClient.zip)
