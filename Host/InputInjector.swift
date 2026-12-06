@@ -3,6 +3,7 @@ import CoreGraphics
 
 final class InputInjector {
     var activeDisplayID: CGDirectDisplayID = CGMainDisplayID()
+    var dryRun: Bool = false
     private(set) var currentModifiers: CGEventFlags = []
     private var lastCursorPoint: CGPoint?
     private let eventSource = CGEventSource(stateID: .privateState)
@@ -42,7 +43,9 @@ final class InputInjector {
         if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: false) {
             ev.type = .flagsChanged
             ev.flags = flags
-            ev.post(tap: .cghidEventTap)
+            if !dryRun {
+                ev.post(tap: .cghidEventTap)
+            }
         }
     }
 
@@ -97,7 +100,9 @@ final class InputInjector {
         }
         if moved, let mv = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
             mv.flags = currentModifiers
-            mv.post(tap: .cghidEventTap)
+            if !dryRun {
+                mv.post(tap: .cghidEventTap)
+            }
             lastCursorPoint = pt
         }
     }
@@ -145,13 +150,17 @@ final class InputInjector {
                         ev.setIntegerValueField(.scrollWheelEventScrollPhase, value: scrollPhase)
                         ev.setIntegerValueField(.scrollWheelEventMomentumPhase, value: momentumPhase)
                     }
-                    ev.post(tap: .cghidEventTap)
+                    if !dryRun {
+                        ev.post(tap: .cghidEventTap)
+                    }
                 }
             }
         case LDMouseMove:
             if let ev = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
                 ev.flags = currentModifiers
-                ev.post(tap: .cghidEventTap)
+                if !dryRun {
+                    ev.post(tap: .cghidEventTap)
+                }
                 lastCursorPoint = pt
             }
         case LDMouseLeftDown:
@@ -194,7 +203,9 @@ final class InputInjector {
                 ev.setIntegerValueField(.mouseEventButtonNumber, value: rawBtn)
             }
             ev.flags = currentModifiers
-            ev.post(tap: .cghidEventTap)
+            if !dryRun {
+                ev.post(tap: .cghidEventTap)
+            }
             lastCursorPoint = pt
         }
     }
@@ -211,12 +222,16 @@ final class InputInjector {
                 if payload.isRepeat != 0 {
                     ev.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
                 }
-                ev.post(tap: .cghidEventTap)
+                if !dryRun {
+                    ev.post(tap: .cghidEventTap)
+                }
             }
         case LDKeyUp:
             if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: false) {
                 ev.flags = flags
-                ev.post(tap: .cghidEventTap)
+                if !dryRun {
+                    ev.post(tap: .cghidEventTap)
+                }
             }
         case LDKeyFlagsChanged:
             if flags.isEmpty {

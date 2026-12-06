@@ -166,8 +166,9 @@ private func runHostComponentSelfTests(h264OutPath: String) -> Int32 {
     assertHost(ScreenCaptureManager.shouldEmitFrame(nowNs: baseNs + 10_000_000_000, lastInputNs: baseNs, lastEmitNs: baseNs + 9_890_000_000, configuredFps: 60), "long idle (10.0s) must allow 110ms interval (~10fps)")
     print("PASS: Host ScreenCaptureManager adaptive VFR idle pacing verified")
 
-    // 2. Real InputInjector Modifier Non-Stick Verification
+    // 2. Real InputInjector Modifier Non-Stick Verification (dryRun avoids posting Cmd+= into active apps)
     let injector = InputInjector()
+    injector.dryRun = true
     let cmdMask = UInt64(NSEvent.ModifierFlags.command.rawValue)
     injector.handleKey(LDKeyPayload(subtype: UInt8(LDKeyDown.rawValue), isRepeat: 0, keyCode: 24, modifiers: cmdMask))
     injector.handleKey(LDKeyPayload(subtype: UInt8(LDKeyUp.rawValue), isRepeat: 0, keyCode: 24, modifiers: cmdMask))
