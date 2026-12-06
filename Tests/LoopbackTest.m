@@ -233,7 +233,24 @@ static void testVideoViewInputAndDecode(NSString * _Nullable h264BlobPath) {
         }
         assertTrue(view.videoLayer.contents != nil, "VTDecompressionSession must render BGRA sRGB IOSurface onto CALayer.contents");
         assertTrue(view.usingHardwareDecode == YES, "Hardware decode must be active");
-        printf("PASS: End-to-End Host VideoEncoder -> Client VTDecompressionSession -> BGRA sRGB IOSurface verified (decode=%s)\n",
+
+        __block BOOL recoveredKeyReq = NO;
+        view.onNeedKeyframe = ^{
+            recoveredKeyReq = YES;
+        };
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        view.videoLayer.contents = nil;
+        [CATransaction commit];
+        [view invalidateDecoderForRecovery];
+        assertTrue(recoveredKeyReq == YES, "invalidateDecoderForRecovery must request a keyframe");
+        [view enqueueVideoFrame:idrData isKeyframe:YES tsMs:32];
+        NSDate *recDeadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
+        while (view.videoLayer.contents == nil && [NSDate date].timeIntervalSince1970 < recDeadline.timeIntervalSince1970) {
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+        }
+        assertTrue(view.videoLayer.contents != nil, "Decoder must recover and render IDR after invalidateDecoderForRecovery");
+        printf("PASS: End-to-End Host VideoEncoder -> Client VTDecompressionSession -> BGRA sRGB IOSurface + recovery verified (decode=%s)\n",
                view.usingHardwareDecode ? "HW" : "SW");
     }
 

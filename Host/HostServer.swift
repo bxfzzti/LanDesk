@@ -6,7 +6,7 @@ import ApplicationServices
 import IOKit.pwr_mgt
 import Carbon.HIToolbox
 
-final class HostServer {
+final class HostServer: @unchecked Sendable {
     enum ApprovalDecision {
         case trustAlways
         case allowOnce
@@ -58,8 +58,14 @@ final class HostServer {
     private var lastWakeAtNs: UInt64 = 0
     private var lastReportedScreenLocked: Bool? = nil
     private var lastReportedSecureInput: Bool? = nil
+    private var cachedSecureInput: Bool = false
+    private var heartbeatTicks: Int = 0
+    private var lastCaptureRestartAtNs: UInt64 = 0
+    private var captureRestartCount: Int = 0
     private var reconfigureGeneration: UInt64 = 0
-    private var reconfigureTask: Task<Void, Never>?
+    private var pipelineTask: Task<Void, Never>?
+    private let pipelineStateLock = NSLock()
+    private var _pipelineReady = false
 
     private(set) var status = StatusSnapshot() {
         didSet {
@@ -86,6 +92,25 @@ final class HostServer {
         setupCallbacks()
     }
 
+    private func setPipelineReady(_ ready: Bool) {
+        pipelineStateLock.lock()
+        _pipelineReady = ready
+        pipelineStateLock.unlock()
+    }
+
+    private func isPipelineReady() -> Bool {
+        pipelineStateLock.lock()
+        let v = _pipelineReady
+        pipelineStateLock.unlock()
+        return v
+    }
+
+    private func shouldContinuePipeline(for sess: ClientSession, generation: UInt64) -> Bool {
+        networkQueue.sync {
+            self.activeSession === sess && sess.authenticated && self.reconfigureGeneration == generation
+        }
+    }
+
     private func setupCallbacks() {
         encoder.onConfig = { [weak self] cfgData in
             self?.activeSession?.send(type: UInt8(LDMsgVideoConfig.rawValue), flags: 0, payload: cfgData, tsMs: 0, isVideoDelta: false)
@@ -97,14 +122,31 @@ final class HostServer {
             sess.send(type: UInt8(LDMsgVideoFrame.rawValue), flags: isKey ? 1 : 0, payload: frameData, tsMs: tsMs, isVideoDelta: !isKey)
         }
         capture.onVideoFrame = { [weak self] pb, pts, tsMs in
-            self?.encoder.encode(pixelBuffer: pb, pts: pts, timestampMs: tsMs)
+            guard let self = self, self.isPipelineReady() else { return }
+            self.encoder.encode(pixelBuffer: pb, pts: pts, timestampMs: tsMs)
         }
         capture.onAudioPCM = { [weak self] pcm, tsMs in
             guard let self = self, let sess = self.activeSession, sess.authenticated else { return }
             sess.send(type: UInt8(LDMsgAudioPCM.rawValue), flags: 0, payload: pcm, tsMs: tsMs, isVideoDelta: false)
         }
-        capture.onError = { msg in
-            NSLog("LanDesk capture error: %@", msg)
+        capture.onError = { [weak self] msg in
+            HostLog.error("SCStream stopped with error: \(msg)")
+            guard let self = self else { return }
+            self.networkQueue.async {
+                guard let sess = self.activeSession, sess.authenticated, !self.selfTestMode else { return }
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                if nowNs >= self.lastCaptureRestartAtNs && (nowNs - self.lastCaptureRestartAtNs) > 15_000_000_000 {
+                    self.captureRestartCount = 0
+                }
+                if self.captureRestartCount < 3 {
+                    self.captureRestartCount += 1
+                    self.lastCaptureRestartAtNs = nowNs
+                    HostLog.info("Auto-recovering capture pipeline after SCStream error (\(self.captureRestartCount)/3)")
+                    self.reconfigureMedia(reason: "streamError")
+                } else {
+                    HostLog.error("Skipping SCStream auto-recovery (rate limit reached)")
+                }
+            }
         }
         clipboard.onLocalChange = { [weak self] kind, content in
             guard let self = self, let sess = self.activeSession, sess.authenticated else { return }
@@ -157,12 +199,13 @@ final class HostServer {
                 let actual = l.port?.rawValue ?? portVal
                 self.status.listening = true
                 self.status.actualPort = actual
+                HostLog.info("HostServer listening on port \(actual)")
                 if self.selfTestMode {
                     print("LANDESK_SELFTEST_PORT=\(actual)")
                     fflush(stdout)
                 }
             case .failed(let err):
-                NSLog("LanDesk listener failed: %@", err.localizedDescription)
+                HostLog.error("LanDesk listener failed: \(err.localizedDescription)")
                 self.status.listening = false
             case .cancelled:
                 self.status.listening = false
@@ -195,7 +238,12 @@ final class HostServer {
                 self.status.activeFps = fps
                 self.status.activeMbps = (mbps * 10.0).rounded() / 10.0
                 if !self.selfTestMode {
+                    self.refreshSecureInputOnMain()
                     self.sendSessionState(sess: sess, force: false)
+                    self.heartbeatTicks &+= 1
+                    if self.heartbeatTicks % 10 == 0 {
+                        HostLog.info("heartbeat fps=\(fps) mbps=\(self.status.activeMbps) vd=\(self.status.virtualDisplayActive) locked=\(self.lastReportedScreenLocked ?? false) secureInput=\(self.cachedSecureInput)")
+                    }
                 }
             } else {
                 self.status.activeFps = 0
@@ -222,17 +270,20 @@ final class HostServer {
         status.virtualDisplayActive = false
     }
 
-    func reconfigureMedia() {
+    func reconfigureMedia(reason: String = "manual") {
         networkQueue.async { [weak self] in
             guard let self = self, let sess = self.activeSession, sess.authenticated, !self.selfTestMode else { return }
             self.reconfigureGeneration &+= 1
             let gen = self.reconfigureGeneration
-            self.reconfigureTask?.cancel()
-            self.reconfigureTask = Task { [weak self] in
+            let prev = self.pipelineTask
+            prev?.cancel()
+            HostLog.info("Scheduling reconfigureMedia reason=\(reason) gen=\(gen)")
+            self.pipelineTask = Task { [weak self] in
+                _ = await prev?.value
                 // Short debounce lets rapid toggles coalesce cleanly
-                try? await Task.sleep(nanoseconds: 40_000_000)
+                try? await Task.sleep(nanoseconds: 50_000_000)
                 guard !Task.isCancelled, let self = self else { return }
-                await self.startCapturePipeline(for: sess, generation: gen)
+                await self.startCapturePipeline(for: sess, generation: gen, reason: reason)
             }
         }
     }
@@ -255,7 +306,9 @@ final class HostServer {
         let sess = ClientSession(connection: conn, queue: networkQueue)
         pendingSessions[ObjectIdentifier(sess)] = sess
         sess.onNeedKeyframe = { [weak self] in
-            self?.encoder.forceKeyframe()
+            guard let self = self else { return }
+            self.capture.requestImmediateFrame()
+            self.encoder.forceKeyframe(reencodeLastFrame: true)
         }
         sess.onPacket = { [weak self, weak sess] header, payload in
             guard let self = self, let sess = sess else { return }
@@ -287,11 +340,26 @@ final class HostServer {
         sleepAssertionID = 0
     }
 
-    static func currentSessionLockState() -> (locked: Bool, secureInput: Bool) {
+    static func currentSessionLockState(cachedSecureInput: Bool? = nil) -> (locked: Bool, secureInput: Bool) {
         let dict = CGSessionCopyCurrentDictionary() as? [String: Any]
         let locked = (dict?["CGSSessionScreenIsLocked"] as? Bool)
             ?? ((dict?["CGSSessionScreenIsLocked"] as? Int ?? 0) != 0)
-        return (locked, IsSecureEventInputEnabled())
+        let secure: Bool
+        if Thread.isMainThread {
+            secure = IsSecureEventInputEnabled()
+        } else {
+            secure = cachedSecureInput ?? false
+        }
+        return (locked, secure)
+    }
+
+    private func refreshSecureInputOnMain() {
+        DispatchQueue.main.async { [weak self] in
+            let sec = IsSecureEventInputEnabled()
+            self?.networkQueue.async {
+                self?.cachedSecureInput = sec
+            }
+        }
     }
 
     private func wakeDisplayIfNeeded(force: Bool = false) {
@@ -311,11 +379,12 @@ final class HostServer {
 
     private func sendSessionState(sess: ClientSession, force: Bool = false) {
         guard !selfTestMode, sess.authenticated else { return }
-        let st = Self.currentSessionLockState()
+        let st = Self.currentSessionLockState(cachedSecureInput: cachedSecureInput)
         let justUnlocked = (lastReportedScreenLocked == true && !st.locked)
         if force || lastReportedScreenLocked != st.locked || lastReportedSecureInput != st.secureInput {
             lastReportedScreenLocked = st.locked
             lastReportedSecureInput = st.secureInput
+            HostLog.info("sessionState locked=\(st.locked) secureInput=\(st.secureInput)")
             let msg: [String: Any] = [
                 "event": "sessionState",
                 "screenLocked": st.locked,
@@ -326,17 +395,23 @@ final class HostServer {
             }
         }
         if justUnlocked {
-            reconfigureMedia()
-            encoder.forceKeyframe()
+            reconfigureMedia(reason: "unlocked")
+            capture.requestImmediateFrame()
+            encoder.forceKeyframe(reencodeLastFrame: true)
         }
     }
 
     private func cleanupSession() {
-        reconfigureTask?.cancel()
-        reconfigureTask = nil
+        HostLog.info("Cleaning up session")
+        reconfigureGeneration &+= 1
+        let prev = pipelineTask
+        prev?.cancel()
+        setPipelineReady(false)
         activeSession = nil
         lastReportedScreenLocked = nil
         lastReportedSecureInput = nil
+        heartbeatTicks = 0
+        captureRestartCount = 0
         status.clientName = nil
         status.activeFps = 0
         status.activeMbps = 0
@@ -344,12 +419,15 @@ final class HostServer {
         injector.resetState()
         releaseSleepAssertion()
         if !selfTestMode {
-            Task {
-                await capture.stop()
-            }
             encoder.invalidate()
             virtualDisplay.disable()
             status.virtualDisplayActive = false
+            pipelineTask = Task { [weak self] in
+                _ = await prev?.value
+                await self?.capture.stop()
+            }
+        } else {
+            pipelineTask = nil
         }
     }
 
@@ -370,22 +448,26 @@ final class HostServer {
         case LDMsgMouseEvent:
             guard sess.authenticated, !selfTestMode else { return }
             capture.noteUserInput()
-            wakeDisplayIfNeeded(force: false)
             payload.withUnsafeBytes { raw in
                 guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
                 var ev = LDMousePayload()
                 if ld_read_mouse(ptr, payload.count, &ev) {
+                    if ev.subtype == UInt8(LDMouseLeftDown.rawValue) || ev.subtype == UInt8(LDMouseRightDown.rawValue) {
+                        wakeDisplayIfNeeded(force: false)
+                    }
                     injector.handleMouse(ev)
                 }
             }
         case LDMsgKeyEvent:
             guard sess.authenticated, !selfTestMode else { return }
             capture.noteUserInput()
-            wakeDisplayIfNeeded(force: false)
             payload.withUnsafeBytes { raw in
                 guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
                 var ev = LDKeyPayload()
                 if ld_read_key(ptr, payload.count, &ev) {
+                    if ev.subtype == UInt8(LDKeyDown.rawValue) {
+                        wakeDisplayIfNeeded(force: false)
+                    }
                     injector.handleKey(ev)
                 }
             }
@@ -539,6 +621,9 @@ final class HostServer {
         if let audio = helloObj["audioEnabled"] as? Bool {
             config.audioEnabled = audio
         }
+        if let mw = helloObj["maxCaptureWidth"] as? Int, (mw == 1920 || mw == 2560 || mw == 2880 || mw == 3840) {
+            config.maxCaptureWidth = mw
+        }
         if let cw = helloObj["clientPixelWidth"] as? Int, let ch = helloObj["clientPixelHeight"] as? Int, cw >= 1280, ch >= 800 {
             preferredClientPixelWidth = cw
             preferredClientPixelHeight = ch
@@ -568,26 +653,34 @@ final class HostServer {
             return
         }
 
+        HostLog.info("Client authenticated name=\(clientName) fps=\(config.fps) mbps=\(config.bitrateMbps) maxW=\(config.maxCaptureWidth) vd=\(config.virtualDisplayEnabled) clientPx=\(preferredClientPixelWidth)x\(preferredClientPixelHeight)")
         acquireSleepAssertion()
         wakeDisplayIfNeeded(force: true)
         reconfigureGeneration &+= 1
         let gen = reconfigureGeneration
-        reconfigureTask?.cancel()
-        reconfigureTask = Task { [weak self] in
-            await self?.startCapturePipeline(for: sess, generation: gen)
+        let prevTask = pipelineTask
+        prevTask?.cancel()
+        pipelineTask = Task { [weak self] in
+            _ = await prevTask?.value
+            await self?.startCapturePipeline(for: sess, generation: gen, reason: "connect")
         }
     }
 
-    private func startCapturePipeline(for sess: ClientSession, generation: UInt64) async {
-        guard sess === activeSession, sess.authenticated, generation == reconfigureGeneration else { return }
-        var targetID = selectedDisplayID != 0 ? selectedDisplayID : CGMainDisplayID()
+    private func startCapturePipeline(for sess: ClientSession, generation: UInt64, reason: String) async {
+        setPipelineReady(false)
+        guard shouldContinuePipeline(for: sess, generation: generation) else { return }
+
+        let (selDispID, cw, ch) = networkQueue.sync {
+            (self.selectedDisplayID, self.preferredClientPixelWidth, self.preferredClientPixelHeight)
+        }
+        var targetID = selDispID != 0 ? selDispID : CGMainDisplayID()
         if config.virtualDisplayEnabled {
             let preset = config.virtualDisplayPreset
             let vdWidth: Int
             let vdHeight: Int
-            if preset == .auto && preferredClientPixelWidth >= 1280 && preferredClientPixelHeight >= 800 {
-                vdWidth = max(1280, min(3840, preferredClientPixelWidth)) & ~1
-                vdHeight = max(800, min(2400, preferredClientPixelHeight)) & ~1
+            if preset == .auto && cw >= 1280 && ch >= 800 {
+                vdWidth = max(1280, min(3840, cw)) & ~1
+                vdHeight = max(800, min(2400, ch)) & ~1
             } else {
                 vdWidth = preset.width
                 vdHeight = preset.height
@@ -602,13 +695,13 @@ final class HostServer {
             )
             if vid != 0 {
                 targetID = vid
-                status.virtualDisplayActive = true
+                networkQueue.async { [weak self] in self?.status.virtualDisplayActive = true }
             } else {
-                status.virtualDisplayActive = false
+                networkQueue.async { [weak self] in self?.status.virtualDisplayActive = false }
             }
         } else {
             virtualDisplay.disable()
-            status.virtualDisplayActive = false
+            networkQueue.async { [weak self] in self?.status.virtualDisplayActive = false }
         }
 
         let physicalDisplays = await ScreenCaptureManager.listPhysicalDisplays(excluding: virtualDisplay.activeDisplayID)
@@ -616,41 +709,58 @@ final class HostServer {
             [UInt32(d.id), d.name, d.width, d.height, d.isMain]
         }
 
+        guard shouldContinuePipeline(for: sess, generation: generation) else { return }
+
         do {
             let dims = try await capture.start(displayID: targetID, fps: config.fps, maxWidth: config.maxCaptureWidth, audioEnabled: config.audioEnabled, showCursor: config.showRemoteCursor)
-            guard sess === activeSession, sess.authenticated, generation == reconfigureGeneration else { return }
+            guard shouldContinuePipeline(for: sess, generation: generation) else {
+                HostLog.info("Pipeline superseded after capture.start (gen=\(generation), reason=\(reason)); stopping capture")
+                await capture.stop()
+                return
+            }
             injector.activeDisplayID = capture.activeDisplayID
             encoder.configure(width: dims.width, height: dims.height, fps: config.fps, bitrateMbps: config.bitrateMbps)
-            encoder.forceKeyframe()
-            let tokenToSend = pendingIssuedTrustToken
-            pendingIssuedTrustToken = nil
-            sendWelcome(
-                sess: sess,
-                ok: true,
-                error: nil,
-                screenW: dims.width,
-                screenH: dims.height,
-                scale: dims.scale,
-                displays: displayPayload,
-                activeDisplayId: UInt32(capture.activeDisplayID),
-                trustToken: tokenToSend
-            )
+            sess.resetVideoFlowState()
+            networkQueue.sync {
+                let tokenToSend = self.pendingIssuedTrustToken
+                self.pendingIssuedTrustToken = nil
+                self.sendWelcome(
+                    sess: sess,
+                    ok: true,
+                    error: nil,
+                    screenW: dims.width,
+                    screenH: dims.height,
+                    scale: dims.scale,
+                    displays: displayPayload,
+                    activeDisplayId: UInt32(self.capture.activeDisplayID),
+                    trustToken: tokenToSend
+                )
+            }
+            setPipelineReady(true)
+            capture.requestImmediateFrame()
+            encoder.forceKeyframe(reencodeLastFrame: false)
+            HostLog.info("Capture pipeline ready reason=\(reason) display=\(capture.activeDisplayID) dims=\(dims.width)x\(dims.height) fps=\(config.fps) mbps=\(config.bitrateMbps) vd=\(status.virtualDisplayActive)")
+        } catch is CancellationError {
+            HostLog.info("Capture pipeline cancelled (gen=\(generation), reason=\(reason))")
         } catch {
-            NSLog("LanDesk capture.start failed: %@", error.localizedDescription)
+            HostLog.error("LanDesk capture.start failed (\(reason)): \(error.localizedDescription)")
+            guard shouldContinuePipeline(for: sess, generation: generation) else { return }
             let errMsg = CGPreflightScreenCaptureAccess()
                 ? "切换画面失败：\(error.localizedDescription)"
                 : "屏幕录制权限未授权：请前往 系统设置 → 隐私与安全性 → 屏幕录制 勾选 LanDeskHost"
-            sendWelcome(
-                sess: sess,
-                ok: true,
-                error: errMsg,
-                screenW: 1920,
-                screenH: 1080,
-                scale: 1.0,
-                displays: displayPayload,
-                activeDisplayId: UInt32(targetID),
-                trustToken: nil
-            )
+            networkQueue.sync {
+                self.sendWelcome(
+                    sess: sess,
+                    ok: true,
+                    error: errMsg,
+                    screenW: 1920,
+                    screenH: 1080,
+                    scale: 1.0,
+                    displays: displayPayload,
+                    activeDisplayId: UInt32(targetID),
+                    trustToken: nil
+                )
+            }
         }
     }
 
@@ -666,7 +776,7 @@ final class HostServer {
         activeDisplayId: UInt32 = 0,
         trustToken: String? = nil
     ) {
-        let lockSt = selfTestMode ? (locked: false, secureInput: false) : Self.currentSessionLockState()
+        let lockSt = selfTestMode ? (locked: false, secureInput: false) : Self.currentSessionLockState(cachedSecureInput: cachedSecureInput)
         if !selfTestMode {
             lastReportedScreenLocked = lockSt.locked
             lastReportedSecureInput = lockSt.secureInput
@@ -722,7 +832,9 @@ final class HostServer {
 
         switch cmd {
         case "requestKeyframe":
-            encoder.forceKeyframe()
+            HostLog.info("requestKeyframe from client")
+            capture.requestImmediateFrame()
+            encoder.forceKeyframe(reencodeLastFrame: true)
         case "setQuality":
             if let mbps = obj["bitrateMbps"] as? Int {
                 config.bitrateMbps = mbps
@@ -730,26 +842,30 @@ final class HostServer {
             }
             if let fps = obj["fps"] as? Int, (fps == 30 || fps == 60), fps != config.fps {
                 config.fps = fps
-                reconfigureMedia()
+                reconfigureMedia(reason: "setQuality:fps:\(fps)")
             }
         case "setAudio":
-            if let en = obj["enabled"] as? Bool {
+            if let en = obj["enabled"] as? Bool, en != config.audioEnabled {
                 config.audioEnabled = en
-                reconfigureMedia()
+                reconfigureMedia(reason: "setAudio:\(en)")
             }
         case "setVirtualDisplay":
             if let en = obj["enabled"] as? Bool {
                 setVirtualDisplayEnabled(en)
             }
         case "setRemoteCursor":
-            if let en = obj["enabled"] as? Bool {
+            if let en = obj["enabled"] as? Bool, en != config.showRemoteCursor {
                 config.showRemoteCursor = en
-                reconfigureMedia()
+                reconfigureMedia(reason: "setRemoteCursor:\(en)")
             }
         case "setResolution":
             if let mw = obj["maxWidth"] as? Int, (mw == 1920 || mw == 2560 || mw == 2880 || mw == 3840) {
-                config.maxCaptureWidth = mw
-                reconfigureMedia()
+                if mw != config.maxCaptureWidth {
+                    config.maxCaptureWidth = mw
+                    reconfigureMedia(reason: "setResolution:\(mw)")
+                } else {
+                    HostLog.info("Ignored redundant setResolution:\(mw)")
+                }
             }
         case "selectDisplay":
             if let rawID = obj["displayId"] as? NSNumber {
@@ -757,7 +873,7 @@ final class HostServer {
                 config.virtualDisplayEnabled = false
                 virtualDisplay.disable()
                 status.virtualDisplayActive = false
-                reconfigureMedia()
+                reconfigureMedia(reason: "selectDisplay:\(rawID.uint32Value)")
             }
         default:
             break
@@ -779,6 +895,7 @@ final class HostServer {
         private var pendingVideoWrites = 0
         private var pendingVideoBytes = 0
         private var waitingForKeyframe = false
+        private var lastCongestionKeyframeNs: UInt64 = 0
         private var closed = false
 
         init(connection: NWConnection, queue: DispatchQueue) {
@@ -808,6 +925,13 @@ final class HostServer {
             }
         }
 
+        func resetVideoFlowState() {
+            queue.async {
+                self.waitingForKeyframe = false
+                self.lastCongestionKeyframeNs = 0
+            }
+        }
+
         func send(type: UInt8, flags: UInt8, payload: Data, tsMs: UInt32, isVideoDelta: Bool) {
             queue.async {
                 guard !self.closed else { return }
@@ -820,9 +944,15 @@ final class HostServer {
                     if self.waitingForKeyframe {
                         return
                     }
-                    if self.pendingVideoWrites >= 3 || self.pendingVideoBytes >= 1_500_000 {
+                    if self.pendingVideoWrites >= 6 || self.pendingVideoBytes >= 2_500_000 {
                         self.waitingForKeyframe = true
-                        self.onNeedKeyframe?()
+                        let nowNs = DispatchTime.now().uptimeNanoseconds
+                        let elapsed = nowNs >= self.lastCongestionKeyframeNs ? (nowNs - self.lastCongestionKeyframeNs) : 500_000_000
+                        if elapsed >= 500_000_000 {
+                            self.lastCongestionKeyframeNs = nowNs
+                            HostLog.info("Host congestion drop: pendingWrites=\(self.pendingVideoWrites) pendingBytes=\(self.pendingVideoBytes)")
+                            self.onNeedKeyframe?()
+                        }
                         return
                     }
                 }

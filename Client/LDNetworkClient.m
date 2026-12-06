@@ -1,4 +1,5 @@
 #import "LDNetworkClient.h"
+#import "LDLogger.h"
 #import <Security/Security.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <mach/mach_time.h>
@@ -205,6 +206,8 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
         self.pendingBitrateMbps = bitrateMbps;
         self.pendingFps = fps;
         self.pendingAudioEnabled = audioEnabled;
+        LDLogInfo(@"Connecting key=%@ bitrate=%d fps=%d maxW=%d px=%dx%d",
+                  epKey, bitrateMbps, fps, self.requestedMaxCaptureWidth, self.clientPixelWidth, self.clientPixelHeight);
 
         nw_parameters_t params = nw_parameters_create_secure_tcp(^(nw_protocol_options_t tlsOpts) {
             sec_protocol_options_t sec = nw_tls_copy_sec_protocol_options(tlsOpts);
@@ -249,11 +252,12 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
         dispatch_source_cancel(self.connectTimeoutTimer);
     }
     dispatch_source_t timeout = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.netQueue);
-    dispatch_source_set_timer(timeout, dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), DISPATCH_TIME_FOREVER, 200 * NSEC_PER_MSEC);
+    dispatch_source_set_timer(timeout, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), DISPATCH_TIME_FOREVER, 200 * NSEC_PER_MSEC);
     __weak typeof(self) weakSelfTimeout = self;
     dispatch_source_set_event_handler(timeout, ^{
         __strong typeof(weakSelfTimeout) self = weakSelfTimeout;
         if (!self || self.connection != conn || self.isAuthenticated) return;
+        LDLogError(@"Connection timed out before Welcome");
         [self disconnectLockedWithReason:@"连接超时：请确认被控端 Mac 已运行 LanDeskHost 且处于同一局域网" notify:YES];
     });
     dispatch_resume(timeout);
@@ -266,6 +270,7 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 
         if (state == nw_connection_state_ready) {
             self.isConnected = YES;
+            LDLogInfo(@"TLS connection ready; sending Hello");
             [self sendHello];
             [self startPingTimer];
             [self readLoopForConnection:conn];
@@ -274,6 +279,7 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
             if (error) {
                 int code = nw_error_get_error_code(error);
                 reason = [NSString stringWithFormat:@"连接中断 (errno %d)", code];
+                LDLogError(@"Connection state=%d errno=%d", (int)state, code);
             }
             [self disconnectLockedWithReason:reason notify:YES];
         }
@@ -319,6 +325,7 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
     [self.fileCallbacks removeAllObjects];
 
     if (notify && (wasActive || reason != nil) && self.onDisconnected) {
+        LDLogInfo(@"Disconnected reason=%@ wasActive=%d", reason ?: @"none", wasActive);
         dispatch_async(dispatch_get_main_queue(), ^{
             self.onDisconnected(reason);
         });
@@ -345,6 +352,9 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
     if (self.clientPixelWidth > 0 && self.clientPixelHeight > 0) {
         hello[@"clientPixelWidth"] = @(self.clientPixelWidth);
         hello[@"clientPixelHeight"] = @(self.clientPixelHeight);
+    }
+    if (self.requestedMaxCaptureWidth > 0) {
+        hello[@"maxCaptureWidth"] = @(self.requestedMaxCaptureWidth);
     }
     NSData *json = [NSJSONSerialization dataWithJSONObject:hello options:0 error:nil];
     [self sendPacketType:LDMsgHello flags:0 payload:json tsMs:0];
@@ -513,6 +523,9 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
             }
             BOOL ok = [obj[@"ok"] boolValue];
             self.isAuthenticated = ok;
+            LDLogInfo(@"Welcome ok=%d dims=%@x%@ vd=%@ err=%@",
+                      ok, obj[@"screenWidth"] ?: @0, obj[@"screenHeight"] ?: @0,
+                      obj[@"virtualDisplayActive"] ?: @NO, obj[@"error"] ?: @"");
             NSString *newToken = obj[@"trustToken"];
             if (ok && [newToken isKindOfClass:NSString.class] && newToken.length > 0) {
                 [self storeTrustToken:newToken forKey:self.currentEndpointKey];
@@ -537,15 +550,21 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
                 uint32_t ts = hdr->timestampMs;
                 if (isKey) {
                     self.waitingForKeyframe = NO;
-                } else if (self.waitingForKeyframe || atomic_load(&self->_pendingDecodeFrames) >= 3) {
-                    self.waitingForKeyframe = YES;
-                    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
-                    if (now - self.lastDropKeyframeReqAt > 0.4) {
-                        self.lastDropKeyframeReqAt = now;
-                        NSData *req = [NSJSONSerialization dataWithJSONObject:@{@"cmd": @"requestKeyframe"} options:0 error:nil];
-                        if (req) [self sendPacketType:LDMsgControl flags:0 payload:req tsMs:0];
+                } else {
+                    int pending = atomic_load(&self->_pendingDecodeFrames);
+                    if (self.waitingForKeyframe || pending >= 6) {
+                        if (!self.waitingForKeyframe) {
+                            LDLogInfo(@"Client video drop -> waitingForKeyframe pending=%d", pending);
+                        }
+                        self.waitingForKeyframe = YES;
+                        NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+                        if (now - self.lastDropKeyframeReqAt > 0.4) {
+                            self.lastDropKeyframeReqAt = now;
+                            NSData *req = [NSJSONSerialization dataWithJSONObject:@{@"cmd": @"requestKeyframe"} options:0 error:nil];
+                            if (req) [self sendPacketType:LDMsgControl flags:0 payload:req tsMs:0];
+                        }
+                        break;
                     }
-                    break;
                 }
                 atomic_fetch_add(&self->_pendingDecodeFrames, 1);
                 __weak typeof(self) weakSelf = self;
@@ -580,6 +599,7 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
             if (payload.length > 0 && self.onControlJSON) {
                 NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:payload options:0 error:nil];
                 if ([obj isKindOfClass:NSDictionary.class]) {
+                    LDLogInfo(@"Control event=%@", obj[@"event"] ?: obj[@"cmd"] ?: @"unknown");
                     dispatch_async(dispatch_get_main_queue(), ^{
                         self.onControlJSON(obj);
                     });

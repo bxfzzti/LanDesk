@@ -1,4 +1,5 @@
 #import "LDVideoView.h"
+#import "LDLogger.h"
 #import <CoreMedia/CoreMedia.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <CoreVideo/CoreVideo.h>
@@ -13,8 +14,9 @@
 
 @property (nonatomic, assign) CMVideoFormatDescriptionRef formatDesc;
 @property (nonatomic, assign) VTDecompressionSessionRef decodeSession;
-@property (nonatomic, assign) IOSurfaceRef pendingSurface;
+@property (nonatomic, assign) CVImageBufferRef pendingPixelBuffer;
 @property (nonatomic, assign) BOOL presentScheduled;
+@property (nonatomic, assign) int consecutiveDecodeErrors;
 @property (nonatomic, assign) atomic_int frameCounter;
 @property (nonatomic, assign) atomic_uint_fast64_t byteCounter;
 @property (nonatomic, strong) NSTimer *statsTimer;
@@ -99,9 +101,9 @@ static void LDDecodeOutputCallback(
     [self forceUnhideCursor];
     [_statsTimer invalidate];
     @synchronized(self) {
-        if (_pendingSurface) {
-            CFRelease(_pendingSurface);
-            _pendingSurface = NULL;
+        if (_pendingPixelBuffer) {
+            CVPixelBufferRelease(_pendingPixelBuffer);
+            _pendingPixelBuffer = NULL;
         }
         _presentScheduled = NO;
         if (_decodeSession) {
@@ -230,6 +232,60 @@ static void LDDecodeOutputCallback(
 
 #pragma mark - Zero-Buffer VTDecompressionSession -> IOSurface Renderer
 
+- (BOOL)recreateDecodeSessionLockedWithFormat:(CMVideoFormatDescriptionRef)desc {
+    if (!desc) return NO;
+    if (self.decodeSession) {
+        VTDecompressionSessionInvalidate(self.decodeSession);
+        CFRelease(self.decodeSession);
+        self.decodeSession = NULL;
+    }
+
+    NSDictionary *decoderSpec = @{
+        (__bridge NSString *)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES
+    };
+    NSDictionary *destAttrs = @{
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{}
+    };
+    VTDecompressionOutputCallbackRecord cb = {
+        .decompressionOutputCallback = LDDecodeOutputCallback,
+        .decompressionOutputRefCon = (__bridge void *)self
+    };
+    VTDecompressionSessionRef sess = NULL;
+    OSStatus cst = VTDecompressionSessionCreate(
+        kCFAllocatorDefault,
+        desc,
+        (__bridge CFDictionaryRef)decoderSpec,
+        (__bridge CFDictionaryRef)destAttrs,
+        &cb,
+        &sess
+    );
+    if (cst == noErr && sess) {
+        VTSessionSetProperty(sess, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+        CFBooleanRef hwProp = NULL;
+        BOOL hw = NO;
+        if (VTSessionCopyProperty(sess, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, kCFAllocatorDefault, &hwProp) == noErr && hwProp) {
+            hw = (hwProp == kCFBooleanTrue);
+            CFRelease(hwProp);
+        }
+        self.usingHardwareDecode = hw;
+        self.decodeSession = sess;
+        self.consecutiveDecodeErrors = 0;
+        CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(desc);
+        LDLogInfo(@"Created VTDecompressionSession dims=%dx%d hw=%d", dims.width, dims.height, hw);
+        if (self.onDecodeModeChanged) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self.onDecodeModeChanged) {
+                    self.onDecodeModeChanged(hw);
+                }
+            });
+        }
+        return YES;
+    }
+    LDLogError(@"VTDecompressionSessionCreate failed: %d", (int)cst);
+    return NO;
+}
+
 - (void)applyVideoConfig:(NSData *)configData {
     const uint8_t *bytes = (const uint8_t *)configData.bytes;
     NSUInteger len = configData.length;
@@ -260,55 +316,13 @@ static void LDDecodeOutputCallback(
         if (self.decodeSession && VTDecompressionSessionCanAcceptFormatDescription(self.decodeSession, newDesc)) {
             if (self.formatDesc) CFRelease(self.formatDesc);
             self.formatDesc = newDesc;
+            self.consecutiveDecodeErrors = 0;
         } else {
-            if (self.decodeSession) {
-                VTDecompressionSessionInvalidate(self.decodeSession);
-                CFRelease(self.decodeSession);
-                self.decodeSession = NULL;
-            }
             if (self.formatDesc) {
                 CFRelease(self.formatDesc);
             }
             self.formatDesc = newDesc;
-
-            NSDictionary *decoderSpec = @{
-                (__bridge NSString *)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES
-            };
-            NSDictionary *destAttrs = @{
-                (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
-                (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{}
-            };
-            VTDecompressionOutputCallbackRecord cb = {
-                .decompressionOutputCallback = LDDecodeOutputCallback,
-                .decompressionOutputRefCon = (__bridge void *)self
-            };
-            VTDecompressionSessionRef sess = NULL;
-            OSStatus cst = VTDecompressionSessionCreate(
-                kCFAllocatorDefault,
-                newDesc,
-                (__bridge CFDictionaryRef)decoderSpec,
-                (__bridge CFDictionaryRef)destAttrs,
-                &cb,
-                &sess
-            );
-            if (cst == noErr && sess) {
-                VTSessionSetProperty(sess, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
-                CFBooleanRef hwProp = NULL;
-                BOOL hw = NO;
-                if (VTSessionCopyProperty(sess, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, kCFAllocatorDefault, &hwProp) == noErr && hwProp) {
-                    hw = (hwProp == kCFBooleanTrue);
-                    CFRelease(hwProp);
-                }
-                self.usingHardwareDecode = hw;
-                self.decodeSession = sess;
-                if (self.onDecodeModeChanged) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        if (self.onDecodeModeChanged) {
-                            self.onDecodeModeChanged(hw);
-                        }
-                    });
-                }
-            }
+            [self recreateDecodeSessionLockedWithFormat:newDesc];
         }
     }
 
@@ -318,6 +332,22 @@ static void LDDecodeOutputCallback(
             self.remoteResolution = CGSizeMake(dims.width, dims.height);
         });
     }
+}
+
+- (void)invalidateDecoderForRecovery {
+    LDLogInfo(@"Invalidating and recreating VTDecompressionSession for recovery");
+    @synchronized(self) {
+        if (self.decodeSession) {
+            VTDecompressionSessionInvalidate(self.decodeSession);
+            CFRelease(self.decodeSession);
+            self.decodeSession = NULL;
+        }
+        self.consecutiveDecodeErrors = 0;
+        if (self.formatDesc) {
+            [self recreateDecodeSessionLockedWithFormat:self.formatDesc];
+        }
+    }
+    [self requestKeyframeThrottled];
 }
 
 - (void)enqueueVideoFrame:(NSData *)frameData isKeyframe:(BOOL)isKeyframe tsMs:(uint32_t)tsMs {
@@ -394,25 +424,38 @@ static void LDDecodeOutputCallback(
     CFRelease(sess);
 
     if (decStatus != noErr) {
-        [self requestKeyframeThrottled];
+        int streak = 0;
+        @synchronized(self) {
+            self.consecutiveDecodeErrors += 1;
+            streak = self.consecutiveDecodeErrors;
+        }
+        LDLogError(@"VTDecompressionSessionDecodeFrame error=%d streak=%d key=%d len=%lu",
+                   (int)decStatus, streak, isKeyframe, (unsigned long)frameData.length);
+        if (decStatus == kVTInvalidSessionErr || decStatus == kVTVideoDecoderMalfunctionErr || streak >= 3) {
+            [self invalidateDecoderForRecovery];
+        } else {
+            [self requestKeyframeThrottled];
+        }
         return;
     }
 
+    @synchronized(self) {
+        self.consecutiveDecodeErrors = 0;
+    }
     atomic_fetch_add(&self->_frameCounter, 1);
     atomic_fetch_add(&self->_byteCounter, (uint64_t)frameData.length);
 }
 
 - (void)presentDecodedImageBuffer:(CVImageBufferRef)imageBuffer {
-    IOSurfaceRef surf = CVPixelBufferGetIOSurface(imageBuffer);
-    if (!surf) return;
+    if (!CVPixelBufferGetIOSurface(imageBuffer)) return;
 
     BOOL scheduleMain = NO;
     @synchronized(self) {
-        if (self.pendingSurface) {
-            CFRelease(self.pendingSurface);
+        if (self.pendingPixelBuffer) {
+            CVPixelBufferRelease(self.pendingPixelBuffer);
         }
-        CFRetain(surf);
-        self.pendingSurface = surf;
+        CVPixelBufferRetain(imageBuffer);
+        self.pendingPixelBuffer = imageBuffer;
         if (!self.presentScheduled) {
             self.presentScheduled = YES;
             scheduleMain = YES;
@@ -424,18 +467,21 @@ static void LDDecodeOutputCallback(
     dispatch_async(dispatch_get_main_queue(), ^{
         __strong typeof(weakSelf) self = weakSelf;
         if (!self) return;
-        IOSurfaceRef surfToShow = NULL;
+        CVImageBufferRef bufToShow = NULL;
         @synchronized(self) {
-            surfToShow = self.pendingSurface;
-            self.pendingSurface = NULL;
+            bufToShow = self.pendingPixelBuffer;
+            self.pendingPixelBuffer = NULL;
             self.presentScheduled = NO;
         }
-        if (surfToShow) {
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
-            self.videoLayer.contents = (__bridge id)surfToShow;
-            [CATransaction commit];
-            CFRelease(surfToShow);
+        if (bufToShow) {
+            IOSurfaceRef surf = CVPixelBufferGetIOSurface(bufToShow);
+            if (surf) {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                self.videoLayer.contents = (__bridge id)surf;
+                [CATransaction commit];
+            }
+            CVPixelBufferRelease(bufToShow);
         }
     });
 }

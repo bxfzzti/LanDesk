@@ -12,6 +12,11 @@ final class VideoEncoder {
     private var bitrateMbps: Int = 20
     private var forceNextKeyframe = true
     private var lastConfigData: Data?
+    private let configLock = NSLock()
+    private var lastPixelBuffer: CVPixelBuffer?
+    private var lastPts: CMTime = .zero
+    private var lastTimestampMs: UInt32 = 0
+    private var lastForcedIdrAtNs: UInt64 = 0
 
     var onConfig: ((Data) -> Void)?
     var onFrame: ((Data, Bool, UInt32) -> Void)?
@@ -20,6 +25,9 @@ final class VideoEncoder {
         queue.sync {
             let w = Int32(width)
             let h = Int32(height)
+            self.configLock.lock()
+            self.lastConfigData = nil
+            self.configLock.unlock()
             if self.session != nil && self.width == w && self.height == h {
                 let fpsChanged = (self.fps != fps)
                 self.fps = fps
@@ -44,10 +52,28 @@ final class VideoEncoder {
         }
     }
 
-    func forceKeyframe() {
+    func forceKeyframe(reencodeLastFrame: Bool = true) {
         queue.async {
             self.forceNextKeyframe = true
+            self.configLock.lock()
             self.lastConfigData = nil
+            self.configLock.unlock()
+
+            guard reencodeLastFrame, self.session != nil, let pb = self.lastPixelBuffer else {
+                return
+            }
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            let elapsed = nowNs >= self.lastForcedIdrAtNs ? (nowNs - self.lastForcedIdrAtNs) : 150_000_000
+            guard elapsed >= 150_000_000 else {
+                return
+            }
+            self.lastForcedIdrAtNs = nowNs
+            let basePts = self.lastPts.isValid ? self.lastPts : .zero
+            let nextPts = CMTimeAdd(basePts, CMTime(value: 1, timescale: 1000))
+            self.lastPts = nextPts
+            self.lastTimestampMs = self.lastTimestampMs &+ 1
+            self.forceNextKeyframe = false
+            self.encodeLocked(pixelBuffer: pb, pts: nextPts, timestampMs: self.lastTimestampMs, forceKey: true)
         }
     }
 
@@ -67,29 +93,41 @@ final class VideoEncoder {
                 self.invalidateLocked()
                 self.width = pw
                 self.height = ph
+                self.forceNextKeyframe = true
                 self.createSessionLocked()
             }
-            guard let sess = self.session else { return }
+            self.lastPixelBuffer = pixelBuffer
+            self.lastPts = pts
+            self.lastTimestampMs = timestampMs
 
-            var frameProps: CFDictionary?
-            if self.forceNextKeyframe {
-                frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
+            let forceKey = self.forceNextKeyframe
+            if forceKey {
                 self.forceNextKeyframe = false
             }
+            self.encodeLocked(pixelBuffer: pixelBuffer, pts: pts, timestampMs: timestampMs, forceKey: forceKey)
+        }
+    }
 
-            let ctx = Unmanaged.passRetained(FrameContext(encoder: self, tsMs: timestampMs)).toOpaque()
-            let status = VTCompressionSessionEncodeFrame(
-                sess,
-                imageBuffer: pixelBuffer,
-                presentationTimeStamp: pts,
-                duration: CMTime(value: 1, timescale: Int32(max(1, self.fps))),
-                frameProperties: frameProps,
-                sourceFrameRefcon: ctx,
-                infoFlagsOut: nil
-            )
-            if status != noErr {
-                Unmanaged<FrameContext>.fromOpaque(ctx).release()
-            }
+    private func encodeLocked(pixelBuffer: CVPixelBuffer, pts: CMTime, timestampMs: UInt32, forceKey: Bool) {
+        guard let sess = self.session else { return }
+        var frameProps: CFDictionary?
+        if forceKey {
+            frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
+        }
+
+        let ctx = Unmanaged.passRetained(FrameContext(encoder: self, tsMs: timestampMs)).toOpaque()
+        let status = VTCompressionSessionEncodeFrame(
+            sess,
+            imageBuffer: pixelBuffer,
+            presentationTimeStamp: pts,
+            duration: CMTime(value: 1, timescale: Int32(max(1, self.fps))),
+            frameProperties: frameProps,
+            sourceFrameRefcon: ctx,
+            infoFlagsOut: nil
+        )
+        if status != noErr {
+            Unmanaged<FrameContext>.fromOpaque(ctx).release()
+            HostLog.error("VideoEncoder encode failed: \(status)")
         }
     }
 
@@ -104,7 +142,10 @@ final class VideoEncoder {
             VTCompressionSessionInvalidate(s)
             session = nil
         }
+        lastPixelBuffer = nil
+        configLock.lock()
         lastConfigData = nil
+        configLock.unlock()
     }
 
     private func createSessionLocked() {
@@ -133,7 +174,10 @@ final class VideoEncoder {
             refcon: nil,
             compressionSessionOut: &outSession
         )
-        guard status == noErr, let sess = outSession else { return }
+        guard status == noErr, let sess = outSession else {
+            HostLog.error("VideoEncoder VTCompressionSessionCreate(\(width)x\(height) @\(fps)) failed: \(status)")
+            return
+        }
 
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
@@ -149,7 +193,7 @@ final class VideoEncoder {
         applyRatePropertiesLocked()
         let prepStatus = VTCompressionSessionPrepareToEncodeFrames(sess)
         if prepStatus != noErr {
-            NSLog("LanDesk VideoEncoder PrepareToEncodeFrames(%dx%d @%d) failed: %d", width, height, fps, prepStatus)
+            HostLog.error("VideoEncoder PrepareToEncodeFrames(\(width)x\(height) @\(fps)) failed: \(prepStatus)")
         }
     }
 
@@ -167,9 +211,15 @@ final class VideoEncoder {
         let notSync = (attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
         let isKeyframe = !notSync
 
-        if isKeyframe, let fmt = CMSampleBufferGetFormatDescription(sampleBuffer) {
-            if let cfg = Self.extractParameterSets(fmt), cfg != lastConfigData {
+        if isKeyframe, let fmt = CMSampleBufferGetFormatDescription(sampleBuffer),
+           let cfg = Self.extractParameterSets(fmt) {
+            configLock.lock()
+            let shouldEmit = (cfg != lastConfigData)
+            if shouldEmit {
                 lastConfigData = cfg
+            }
+            configLock.unlock()
+            if shouldEmit {
                 onConfig?(cfg)
             }
         }

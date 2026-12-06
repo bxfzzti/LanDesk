@@ -29,6 +29,7 @@ swift "$ROOT_DIR/scripts/gen-icons.swift" "$BUILD_DIR/icons"
 
 echo "=== 2. Building LanDeskClient.app (Universal x86_64 + arm64 · macOS 11.0+) ==="
 CLIENT_SRCS=(
+  "$ROOT_DIR/Client/LDLogger.m"
   "$ROOT_DIR/Client/LDNetworkClient.m"
   "$ROOT_DIR/Client/LDVideoView.m"
   "$ROOT_DIR/Client/LDAudioPlayer.m"
@@ -111,6 +112,7 @@ CLIENT_ZIP="$DIST_DIR/LanDeskClient-macOS11+-Universal.zip"
 
 echo "=== 3. Building LanDeskHost.app (Universal x86_64 + arm64 · macOS 14.0+) ==="
 HOST_SWIFT_SRCS=(
+  "$ROOT_DIR/Host/HostLogger.swift"
   "$ROOT_DIR/Host/HostConfig.swift"
   "$ROOT_DIR/Host/VideoEncoder.swift"
   "$ROOT_DIR/Host/ScreenCaptureManager.swift"

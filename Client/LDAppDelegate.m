@@ -1,4 +1,5 @@
 #import "LDAppDelegate.h"
+#import "LDLogger.h"
 #import "LDNetworkClient.h"
 #import "LDVideoView.h"
 #import "LDAudioPlayer.h"
@@ -65,6 +66,8 @@
 @property (nonatomic, assign) BOOL remoteScreenLocked;
 @property (nonatomic, assign) BOOL remoteSecureInput;
 @property (nonatomic, assign) BOOL autoCoolAppliedForSW;
+@property (nonatomic, strong, nullable) NSData *pendingVideoConfig;
+@property (nonatomic, assign) int heartbeatTicks;
 
 // Auto-reconnect state
 @property (nonatomic, strong, nullable) nw_endpoint_t lastEndpoint;
@@ -213,7 +216,9 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
             self.sessionFps = 30;
             [self.hudResPopup selectItemAtIndex:0];
             [self.hudBitratePopup selectItemAtIndex:0];
-            [self.network sendControlJSON:@{@"cmd": @"setResolution", @"maxWidth": @1920}];
+            if (sw > 1920.0) {
+                [self.network sendControlJSON:@{@"cmd": @"setResolution", @"maxWidth": @1920}];
+            }
             [self refreshHudButtons];
         }
         if (err.length > 0) {
@@ -237,6 +242,7 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 if (self.userInitiatedDisconnect) return;
                 [self updateClientBackingResolution];
+                self.network.requestedMaxCaptureWidth = self.sessionCoolMode ? 1920 : 0;
                 if (self.lastManualHost.length > 0) {
                     [self.network connectToHost:self.lastManualHost port:self.lastManualPort pin:self.lastPin bitrateMbps:self.lastBitrateMbps fps:self.lastFps audioEnabled:self.lastAudioOn];
                 } else if (self.lastEndpoint != nil) {
@@ -253,7 +259,20 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
     };
 
     self.network.onVideoConfig = ^(NSData *cfg) {
-        [weakSelf.videoView applyVideoConfig:cfg];
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+        LDVideoView *view = nil;
+        @synchronized(self) {
+            view = self.videoView;
+            if (!view) {
+                self.pendingVideoConfig = cfg;
+            }
+        }
+        if (view) {
+            [view applyVideoConfig:cfg];
+        } else {
+            LDLogInfo(@"Queued early VideoConfig before session window ready (%luB)", (unsigned long)cfg.length);
+        }
     };
 
     self.network.onVideoFrame = ^(NSData *frame, BOOL isKey, uint32_t tsMs) {
@@ -534,6 +553,7 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
     self.lastFps = fps;
     self.lastAudioOn = audioOn;
     [self updateClientBackingResolution];
+    self.network.requestedMaxCaptureWidth = self.sessionCoolMode ? 1920 : 0;
 
     if (manualIP.length > 0) {
         self.lastEndpoint = nil;
@@ -565,6 +585,16 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
     if (!self.sessionWindow) {
         [self buildSessionWindow];
     }
+
+    NSData *queuedCfg = nil;
+    @synchronized(self) {
+        queuedCfg = self.pendingVideoConfig;
+        self.pendingVideoConfig = nil;
+    }
+    if (queuedCfg) {
+        [self.videoView applyVideoConfig:queuedCfg];
+    }
+    self.heartbeatTicks = 0;
 
     self.videoView.remoteResolution = remoteRes;
     self.videoView.fillScreen = self.sessionFillScreen;
@@ -645,6 +675,11 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
         self.currentFps = fps;
         self.currentMbps = mbps;
         [self updateTelemetryText];
+        self.heartbeatTicks += 1;
+        if (self.heartbeatTicks % 10 == 0) {
+            LDLogInfo(@"heartbeat fps=%d mbps=%.1f rtt=%.1fms hw=%d locked=%d",
+                      fps, mbps, self.currentRttMs, self.videoView.usingHardwareDecode, self.remoteScreenLocked);
+        }
     };
     self.videoView.onMouseNearTop = ^(BOOL nearTop) {
         if (nearTop) {

@@ -47,6 +47,7 @@ rm -f "$H264_BLOB"
 echo "=== 5. Compiling & Running Full E2E Client + TLS 1.2 PSK Loopback Suite ==="
 clang -fobjc-arc -O2 -Wall -Wno-unused-parameter -isysroot "$SDK" -arch arm64 -mmacosx-version-min=11.0 \
   "$ROOT_DIR/Tests/LoopbackTest.m" \
+  "$ROOT_DIR/Client/LDLogger.m" \
   "$ROOT_DIR/Client/LDNetworkClient.m" \
   "$ROOT_DIR/Client/LDVideoView.m" \
   "$ROOT_DIR/Client/LDAudioPlayer.m" \

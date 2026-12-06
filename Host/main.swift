@@ -166,8 +166,61 @@ private func runHostComponentSelfTests(h264OutPath: String) -> Int32 {
     assertHost(ScreenCaptureManager.shouldEmitFrame(nowNs: baseNs + 10_000_000_000, lastInputNs: baseNs, lastEmitNs: baseNs + 9_870_000_000, configuredFps: 60), "medium idle (10.0s) must allow 130ms interval (~8fps)")
     assertHost(!ScreenCaptureManager.shouldEmitFrame(nowNs: baseNs + 20_000_000_000, lastInputNs: baseNs, lastEmitNs: baseNs + 19_870_000_000, configuredFps: 60), "long idle (20.0s) must throttle 130ms interval")
     assertHost(ScreenCaptureManager.shouldEmitFrame(nowNs: baseNs + 20_000_000_000, lastInputNs: baseNs, lastEmitNs: baseNs + 19_740_000_000, configuredFps: 60), "long idle (20.0s) must allow 260ms interval (~4fps)")
+    // 1d. Verify forceKeyframe(reencodeLastFrame: true) emits fresh SPS/PPS + IDR on static screen
+    let reEnc = VideoEncoder()
+    let reLock = NSLock()
+    var reCfg: Data?
+    var reKeyCount = 0
+    let firstSem = DispatchSemaphore(value: 0)
+    let secondSem = DispatchSemaphore(value: 0)
+    reEnc.onConfig = { cfg in
+        reLock.lock()
+        reCfg = cfg
+        reLock.unlock()
+    }
+    reEnc.onFrame = { data, isKey, _ in
+        guard isKey && data.count > 100 else { return }
+        reLock.lock()
+        reKeyCount += 1
+        let cnt = reKeyCount
+        reLock.unlock()
+        if cnt == 1 {
+            firstSem.signal()
+        } else if cnt >= 2 {
+            secondSem.signal()
+        }
+    }
+    reEnc.configure(width: 1280, height: 800, fps: 30, bitrateMbps: 10)
+    var staticPb: CVPixelBuffer?
+    let staticAttrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
+    let staticSt = CVPixelBufferCreate(
+        kCFAllocatorDefault,
+        1280,
+        800,
+        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        staticAttrs as CFDictionary,
+        &staticPb
+    )
+    assertHost(staticSt == kCVReturnSuccess && staticPb != nil, "create static re-encode CVPixelBuffer")
+    if let px = staticPb {
+        reEnc.encode(pixelBuffer: px, pts: CMTime(value: 1, timescale: 30), timestampMs: 33)
+    }
+    assertHost(firstSem.wait(timeout: .now() + 3.0) == .success, "initial static IDR frame emitted")
+    reLock.lock()
+    reCfg = nil
+    reLock.unlock()
+    reEnc.forceKeyframe(reencodeLastFrame: true)
+    assertHost(secondSem.wait(timeout: .now() + 3.0) == .success, "forceKeyframe(reencodeLastFrame: true) must emit fresh IDR without new encode call")
+    reLock.lock()
+    let gotReCfg = (reCfg?.count ?? 0) >= 10
+    reLock.unlock()
+    reEnc.invalidate()
+    assertHost(gotReCfg, "forceKeyframe(reencodeLastFrame: true) must re-emit SPS/PPS config")
+
+    let scmProbe = ScreenCaptureManager()
+    scmProbe.requestImmediateFrame()
     let lockState = HostServer.currentSessionLockState()
-    print("PASS: Host ScreenCaptureManager adaptive VFR (60/15/8/4fps) & session state (\(lockState)) verified")
+    print("PASS: Host ScreenCaptureManager adaptive VFR, static IDR re-encode & session state (\(lockState)) verified")
 
     // 2. Real InputInjector Modifier Non-Stick Verification (dryRun avoids posting Cmd+= into active apps)
     let injector = InputInjector()

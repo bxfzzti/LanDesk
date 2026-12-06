@@ -15,6 +15,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) BOOL isAuthenticated;
 @property (nonatomic, assign) int clientPixelWidth;
 @property (nonatomic, assign) int clientPixelHeight;
+@property (nonatomic, assign) int requestedMaxCaptureWidth;
 @property (nonatomic, assign) BOOL trustThisDevice;
 
 @property (nonatomic, copy, nullable) void (^onHostsChanged)(NSArray<LDDiscoveredHost *> *hosts);

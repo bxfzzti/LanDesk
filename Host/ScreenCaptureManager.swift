@@ -63,6 +63,7 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastInputAtNs: UInt64 = DispatchTime.now().uptimeNanoseconds
     private var lastEncodedFrameAtNs: UInt64 = 0
     private var configuredFps: Int = 60
+    private var forceNextFrame: Bool = false
 
     var onVideoFrame: ((CVPixelBuffer, CMTime, UInt32) -> Void)?
     var onAudioPCM: ((Data, UInt32) -> Void)?
@@ -73,6 +74,15 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         configuredFps = fps
         lastEncodedFrameAtNs = 0
         lastInputAtNs = DispatchTime.now().uptimeNanoseconds
+        forceNextFrame = true
+        pacingLock.unlock()
+    }
+
+    func requestImmediateFrame() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        pacingLock.lock()
+        forceNextFrame = true
+        lastInputAtNs = now
         pacingLock.unlock()
     }
 
@@ -211,6 +221,10 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
             try newStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
         }
         try await newStream.startCapture()
+        if Task.isCancelled {
+            try? await newStream.stopCapture()
+            throw CancellationError()
+        }
         self.stream = newStream
         self.silentAudioStreak = 0
         resetPacingState(fps: fps)
@@ -239,18 +253,25 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
 
             let nowNs = DispatchTime.now().uptimeNanoseconds
             pacingLock.lock()
-            let hasEmittedFirst = (lastEncodedFrameAtNs != 0)
-            if hasEmittedFirst, let dirty = info[.dirtyRects] as? [Any], dirty.isEmpty {
-                pacingLock.unlock()
-                return
-            }
-            let allow = Self.shouldEmitFrame(nowNs: nowNs, lastInputNs: lastInputAtNs, lastEmitNs: lastEncodedFrameAtNs, configuredFps: configuredFps)
-            if allow {
+            let forced = forceNextFrame
+            if forced {
+                forceNextFrame = false
                 lastEncodedFrameAtNs = nowNs
-            }
-            pacingLock.unlock()
-            if !allow {
-                return
+                pacingLock.unlock()
+            } else {
+                let hasEmittedFirst = (lastEncodedFrameAtNs != 0)
+                if hasEmittedFirst, let dirty = info[.dirtyRects] as? [Any], dirty.isEmpty {
+                    pacingLock.unlock()
+                    return
+                }
+                let allow = Self.shouldEmitFrame(nowNs: nowNs, lastInputNs: lastInputAtNs, lastEmitNs: lastEncodedFrameAtNs, configuredFps: configuredFps)
+                if allow {
+                    lastEncodedFrameAtNs = nowNs
+                }
+                pacingLock.unlock()
+                if !allow {
+                    return
+                }
             }
 
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
