@@ -6,6 +6,9 @@
 @interface LDVirtualDisplayController ()
 @property (nonatomic, strong, nullable) id virtualDisplay;
 @property (nonatomic, assign, readwrite) CGDirectDisplayID activeDisplayID;
+@property (nonatomic, assign) NSUInteger activeWidth;
+@property (nonatomic, assign) NSUInteger activeHeight;
+@property (nonatomic, assign) BOOL activeHiDPI;
 @property (nonatomic, strong) dispatch_queue_t displayQueue;
 @property (nonatomic, strong) NSMutableArray<NSNumber *> *mirroredDisplays;
 @end
@@ -39,6 +42,15 @@
                                 name:(NSString *)name {
     if (![LDVirtualDisplayController isSupported]) {
         return 0;
+    }
+
+    if (self.virtualDisplay != nil &&
+        self.activeDisplayID != 0 &&
+        CGDisplayIsActive(self.activeDisplayID) &&
+        self.activeWidth == width &&
+        self.activeHeight == height &&
+        self.activeHiDPI == hiDPI) {
+        return self.activeDisplayID;
     }
 
     [self disable];
@@ -113,6 +125,9 @@
     CGDirectDisplayID did = ((CGDirectDisplayID (*)(id, SEL))objc_msgSend)(display, @selector(displayID));
     self.virtualDisplay = display;
     self.activeDisplayID = did;
+    self.activeWidth = width;
+    self.activeHeight = height;
+    self.activeHiDPI = hiDPI;
 
     // Wait briefly for WindowServer to register the virtual display, then mirror physical displays onto it
     // so the main desktop, Dock, and all open app windows move seamlessly onto the 16:10 canvas.
@@ -161,6 +176,9 @@
     }
     self.virtualDisplay = nil;
     self.activeDisplayID = 0;
+    self.activeWidth = 0;
+    self.activeHeight = 0;
+    self.activeHiDPI = NO;
 }
 
 @end

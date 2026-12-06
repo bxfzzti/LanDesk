@@ -89,6 +89,61 @@ private func runHostComponentSelfTests(h264OutPath: String) -> Int32 {
     }
     print("PASS: Host VideoEncoder real H.264 hardware encode (cfg=\(cfgData!.count)B, idr=\(frames[0].data.count)B, avg=\(avgFrameKB)KB)")
 
+    // 1a. Verify 16:10 virtual display and HiDPI encode matrix never hits ProfileLevel -12902
+    let vdMatrix: [(w: Int, h: Int, fps: Int, mbps: Int)] = [
+        (1920, 1200, 30, 10),
+        (2560, 1600, 30, 15),
+        (2560, 1440, 30, 15),
+        (2560, 1600, 60, 25),
+    ]
+    for mode in vdMatrix {
+        let mEnc = VideoEncoder()
+        let mLock = NSLock()
+        let mSem = DispatchSemaphore(value: 0)
+        var mCfg: Data?
+        var mIdrBytes = 0
+        mEnc.onConfig = { cfg in
+            mLock.lock()
+            mCfg = cfg
+            mLock.unlock()
+        }
+        mEnc.onFrame = { data, isKey, _ in
+            mLock.lock()
+            if isKey && mIdrBytes == 0 {
+                mIdrBytes = data.count
+            }
+            let ready = (mCfg != nil && mIdrBytes > 100)
+            mLock.unlock()
+            if ready {
+                mSem.signal()
+            }
+        }
+        mEnc.configure(width: mode.w, height: mode.h, fps: mode.fps, bitrateMbps: mode.mbps)
+        var mPb: CVPixelBuffer?
+        let mAttrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
+        let mSt = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            mode.w,
+            mode.h,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            mAttrs as CFDictionary,
+            &mPb
+        )
+        assertHost(mSt == kCVReturnSuccess && mPb != nil, "create \(mode.w)x\(mode.h) NV12 CVPixelBuffer")
+        if let px = mPb {
+            let pts = CMTime(value: 0, timescale: Int32(mode.fps))
+            mEnc.encode(pixelBuffer: px, pts: pts, timestampMs: 0)
+        }
+        _ = mSem.wait(timeout: .now() + 3.0)
+        mEnc.invalidate()
+        mLock.lock()
+        let okCfg = (mCfg?.count ?? 0) >= 10
+        let okIdr = mIdrBytes > 100
+        mLock.unlock()
+        assertHost(okCfg && okIdr, "VideoEncoder 16:10/HiDPI encode \(mode.w)x\(mode.h)@\(mode.fps) failed")
+    }
+    print("PASS: Host VideoEncoder 16:10 virtual display matrix (1920x1200@30, 2560x1600@30/60, 2560x1440@30) verified")
+
     // 1b. Audio Silence Gate Verification
     let silentPcm = Data(count: 3840)
     assertHost(ScreenCaptureManager.isSilentPCM(silentPcm), "zero PCM buffer must be detected as silence")

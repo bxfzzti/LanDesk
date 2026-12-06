@@ -538,7 +538,7 @@ final class HostServer {
             let vid = virtualDisplay.enable(
                 withWidth: UInt(vdWidth),
                 height: UInt(vdHeight),
-                refreshRate: Double(config.fps),
+                refreshRate: 60.0,
                 hiDPI: vdHiDPI,
                 name: "LanDesk Virtual"
             )
@@ -578,10 +578,14 @@ final class HostServer {
                 trustToken: tokenToSend
             )
         } catch {
+            NSLog("LanDesk capture.start failed: %@", error.localizedDescription)
+            let errMsg = CGPreflightScreenCaptureAccess()
+                ? "切换画面失败：\(error.localizedDescription)"
+                : "屏幕录制权限未授权：请前往 系统设置 → 隐私与安全性 → 屏幕录制 勾选 LanDeskHost"
             sendWelcome(
                 sess: sess,
                 ok: true,
-                error: "屏幕录制权限未授权：请前往 系统设置 → 隐私与安全性 → 屏幕录制 勾选 LanDeskHost",
+                error: errMsg,
                 screenW: 1920,
                 screenH: 1080,
                 scale: 1.0,

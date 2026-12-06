@@ -190,7 +190,11 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
             self.videoView.remoteResolution = CGSizeMake(sw, sh);
             self.videoView.hideLocalCursor = self.sessionRemoteCursor;
             [self refreshHudButtons];
-            [self showToast:[NSString stringWithFormat:@"画面已更新：%.0f×%.0f", sw, sh] duration:2.2];
+            if (err.length > 0) {
+                [self showToast:err duration:5.0];
+            } else {
+                [self showToast:[NSString stringWithFormat:@"画面已更新：%.0f×%.0f", sw, sh] duration:2.2];
+            }
             return;
         }
 
@@ -628,8 +632,8 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
     NSStackView *hudStack = [[NSStackView alloc] init];
     hudStack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     hudStack.alignment = NSLayoutAttributeCenterY;
-    hudStack.spacing = 5;
-    hudStack.edgeInsets = NSEdgeInsetsMake(4, 10, 4, 10);
+    hudStack.spacing = 4;
+    hudStack.edgeInsets = NSEdgeInsetsMake(4, 8, 4, 8);
     hudStack.translatesAutoresizingMaskIntoConstraints = NO;
     [self.hudBar addSubview:hudStack];
 
@@ -647,11 +651,14 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
     self.hudTelemetry = [NSTextField labelWithString:@"● 连接中..."];
     self.hudTelemetry.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
     self.hudTelemetry.textColor = NSColor.whiteColor;
+    self.hudTelemetry.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    [self.hudTelemetry setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
     [hudStack addArrangedSubview:self.hudTelemetry];
 
-    self.hudGrabBtn = [NSButton buttonWithTitle:@"⌘⇥ 穿透" target:self action:@selector(toggleGrabMode)];
+    self.hudGrabBtn = [NSButton buttonWithTitle:@"⌘⇥:关" target:self action:@selector(toggleGrabMode)];
     self.hudGrabBtn.bezelStyle = NSBezelStyleRounded;
     self.hudGrabBtn.controlSize = NSControlSizeSmall;
+    self.hudGrabBtn.toolTip = @"快捷键穿透（Command+Tab 等系统热键直接发往远端，按 Ctrl+Option+Cmd+G 释放）";
     [hudStack addArrangedSubview:self.hudGrabBtn];
 
     self.hudAudioBtn = [NSButton buttonWithTitle:@"🔊" target:self action:@selector(toggleAudio)];
@@ -666,13 +673,14 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
     self.hudBitratePopup.action = @selector(changeHudBitrate);
     [hudStack addArrangedSubview:self.hudBitratePopup];
 
-    self.hudCoolBtn = [NSButton buttonWithTitle:@"❄️ 清凉" target:self action:@selector(toggleCoolMode)];
+    self.hudCoolBtn = [NSButton buttonWithTitle:@"❄️清凉" target:self action:@selector(toggleCoolMode)];
     self.hudCoolBtn.bezelStyle = NSBezelStyleRounded;
     self.hudCoolBtn.controlSize = NSControlSizeSmall;
+    self.hudCoolBtn.toolTip = @"一键切换 1080/1200p · 30fps · 10M 清凉省电模式";
     [hudStack addArrangedSubview:self.hudCoolBtn];
 
     self.hudResPopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    [self.hudResPopup addItemsWithTitles:@[@"1080/1200p", @"2560p Retina", @"2880p 锐利", @"4K 超清"]];
+    [self.hudResPopup addItemsWithTitles:@[@"1080p", @"2560p", @"2880p", @"4K"]];
     self.hudResPopup.controlSize = NSControlSizeSmall;
     self.hudResPopup.target = self;
     self.hudResPopup.action = @selector(changeHudResolution);
@@ -685,17 +693,19 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
     self.hudDisplayPopup.hidden = YES;
     [hudStack addArrangedSubview:self.hudDisplayPopup];
 
-    self.hudVirtualDisplayBtn = [NSButton buttonWithTitle:@"自适应虚拟屏" target:self action:@selector(toggleVirtualDisplay)];
+    self.hudVirtualDisplayBtn = [NSButton buttonWithTitle:@"虚拟屏:关" target:self action:@selector(toggleVirtualDisplay)];
     self.hudVirtualDisplayBtn.bezelStyle = NSBezelStyleRounded;
     self.hudVirtualDisplayBtn.controlSize = NSControlSizeSmall;
+    self.hudVirtualDisplayBtn.toolTip = @"切换自适应 Retina 虚拟屏（无黑边匹配主控端比例）";
     [hudStack addArrangedSubview:self.hudVirtualDisplayBtn];
 
-    self.hudFillBtn = [NSButton buttonWithTitle:@"适应屏幕" target:self action:@selector(toggleFillScreen)];
+    self.hudFillBtn = [NSButton buttonWithTitle:@"适应" target:self action:@selector(toggleFillScreen)];
     self.hudFillBtn.bezelStyle = NSBezelStyleRounded;
     self.hudFillBtn.controlSize = NSControlSizeSmall;
+    self.hudFillBtn.toolTip = @"在等比适应与铺满全屏之间切换";
     [hudStack addArrangedSubview:self.hudFillBtn];
 
-    self.hudFullscreenBtn = [NSButton buttonWithTitle:@"⛶ 全屏" target:self action:@selector(toggleFullscreen)];
+    self.hudFullscreenBtn = [NSButton buttonWithTitle:@"全屏" target:self action:@selector(toggleFullscreen)];
     self.hudFullscreenBtn.bezelStyle = NSBezelStyleRounded;
     self.hudFullscreenBtn.controlSize = NSControlSizeSmall;
     [hudStack addArrangedSubview:self.hudFullscreenBtn];
@@ -703,11 +713,13 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
     self.hudClipboardBtn = [NSButton buttonWithTitle:@"剪贴板:开" target:self action:@selector(toggleClipboard)];
     self.hudClipboardBtn.bezelStyle = NSBezelStyleRounded;
     self.hudClipboardBtn.controlSize = NSControlSizeSmall;
+    self.hudClipboardBtn.toolTip = @"双向剪贴板同步开关";
     [hudStack addArrangedSubview:self.hudClipboardBtn];
 
     self.hudCursorBtn = [NSButton buttonWithTitle:@"本地光标" target:self action:@selector(toggleRemoteCursor)];
     self.hudCursorBtn.bezelStyle = NSBezelStyleRounded;
     self.hudCursorBtn.controlSize = NSControlSizeSmall;
+    self.hudCursorBtn.toolTip = @"在 0 延迟本地光标与远端系统光标之间切换";
     [hudStack addArrangedSubview:self.hudCursorBtn];
 
     NSButton *refreshBtn = [NSButton buttonWithTitle:@"↻" target:self action:@selector(requestKeyframeNow)];
@@ -836,8 +848,12 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
 
 - (void)updateTelemetryText {
     NSString *decTag = self.videoView.usingHardwareDecode ? @"HW" : @"SW";
+    NSString *host = self.remoteHostName ?: @"远程 Mac";
+    if ([host hasSuffix:@".local"] && host.length > 6) {
+        host = [host substringToIndex:(host.length - 6)];
+    }
     self.hudTelemetry.stringValue = [NSString stringWithFormat:@"🔒 %@ | %.0f ms | %d fps | %.1f Mbps | %@",
-                                     self.remoteHostName ?: @"远程 Mac",
+                                     host,
                                      self.currentRttMs,
                                      self.currentFps,
                                      self.currentMbps,
@@ -845,13 +861,13 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
 }
 
 - (void)refreshHudButtons {
-    self.hudGrabBtn.title = self.grabber.grabActive ? @"⌘⇥ 穿透:开" : @"⌘⇥ 穿透:关";
+    self.hudGrabBtn.title = self.grabber.grabActive ? @"⌘⇥:开" : @"⌘⇥:关";
     self.hudAudioBtn.title = self.sessionAudioMuted ? @"🔇" : @"🔊";
-    self.hudCoolBtn.title = self.sessionCoolMode ? @"❄️ 清凉:开" : @"❄️ 清凉";
-    self.hudVirtualDisplayBtn.title = self.sessionVirtualDisplay ? @"自适应虚拟屏:开" : @"自适应虚拟屏:关";
-    self.hudFillBtn.title = self.sessionFillScreen ? @"铺满全屏" : @"等比适应";
+    self.hudCoolBtn.title = self.sessionCoolMode ? @"❄️清凉:开" : @"❄️清凉";
+    self.hudVirtualDisplayBtn.title = self.sessionVirtualDisplay ? @"虚拟屏:开" : @"虚拟屏:关";
+    self.hudFillBtn.title = self.sessionFillScreen ? @"铺满" : @"适应";
     BOOL inFull = (self.sessionWindow.styleMask & NSWindowStyleMaskFullScreen) != 0;
-    self.hudFullscreenBtn.title = inFull ? @"退出全屏" : @"⛶ 全屏";
+    self.hudFullscreenBtn.title = inFull ? @"退出全屏" : @"全屏";
     self.hudClipboardBtn.title = self.sessionClipboardOn ? @"剪贴板:开" : @"剪贴板:关";
     self.hudCursorBtn.title = self.sessionRemoteCursor ? @"远端光标" : @"本地光标";
 

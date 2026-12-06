@@ -121,7 +121,7 @@ final class HostPopoverController: NSViewController {
         // Stream & Feature controls
         stack.addArrangedSubview(sectionLabel("串流与高阶设置"))
 
-        bitratePopup.addItems(withTitles: ["15 Mbps（省流）", "25 Mbps（流畅）", "35 Mbps（文字锐利推荐）", "50 Mbps（无损内网）"])
+        bitratePopup.addItems(withTitles: ["10 Mbps（清凉省电）", "15 Mbps（省流）", "25 Mbps（流畅）", "35 Mbps（文字锐利推荐）", "50 Mbps（无损内网）"])
         bitratePopup.target = self
         bitratePopup.action = #selector(changeBitrate)
         stack.addArrangedSubview(makeControlRow("H.264 码率", control: bitratePopup))
@@ -234,10 +234,11 @@ final class HostPopoverController: NSViewController {
 
         let mbpsIdx: Int
         switch config.bitrateMbps {
-        case ...18: mbpsIdx = 0
-        case 19...29: mbpsIdx = 1
-        case 30...42: mbpsIdx = 2
-        default: mbpsIdx = 3
+        case ...12: mbpsIdx = 0
+        case 13...18: mbpsIdx = 1
+        case 19...29: mbpsIdx = 2
+        case 30...42: mbpsIdx = 3
+        default: mbpsIdx = 4
         }
         bitratePopup.selectItem(at: mbpsIdx)
         let resValues = [1920, 2560, 2880, 3840]
@@ -346,7 +347,7 @@ final class HostPopoverController: NSViewController {
     }
 
     @objc private func changeBitrate() {
-        let values = [15, 25, 35, 50]
+        let values = [10, 15, 25, 35, 50]
         let idx = max(0, min(values.count - 1, bitratePopup.indexOfSelectedItem))
         config.bitrateMbps = values[idx]
         server.reconfigureMedia()

@@ -21,8 +21,15 @@ final class VideoEncoder {
             let w = Int32(width)
             let h = Int32(height)
             if self.session != nil && self.width == w && self.height == h {
+                let fpsChanged = (self.fps != fps)
                 self.fps = fps
                 self.bitrateMbps = bitrateMbps
+                if fpsChanged {
+                    self.invalidateLocked()
+                    self.forceNextKeyframe = true
+                    self.createSessionLocked()
+                    return
+                }
                 self.applyRatePropertiesLocked()
                 self.forceNextKeyframe = true
                 return
@@ -134,21 +141,16 @@ final class VideoEncoder {
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
-        let profileLevel: CFString
-        if width <= 1920 && fps <= 30 {
-            profileLevel = kVTProfileLevel_H264_High_4_1
-        } else if (width <= 2560 && fps <= 30) || (width <= 1920 && fps <= 60) {
-            profileLevel = kVTProfileLevel_H264_High_4_2
-        } else {
-            profileLevel = kVTProfileLevel_H264_High_AutoLevel
-        }
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: profileLevel)
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 15))
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 15.0))
         self.session = sess
         applyRatePropertiesLocked()
-        VTCompressionSessionPrepareToEncodeFrames(sess)
+        let prepStatus = VTCompressionSessionPrepareToEncodeFrames(sess)
+        if prepStatus != noErr {
+            NSLog("LanDesk VideoEncoder PrepareToEncodeFrames(%dx%d @%d) failed: %d", width, height, fps, prepStatus)
+        }
     }
 
     private func applyRatePropertiesLocked() {

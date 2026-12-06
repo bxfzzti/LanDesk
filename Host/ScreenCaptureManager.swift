@@ -87,18 +87,25 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
     func start(displayID: CGDirectDisplayID, fps: Int, maxWidth: Int, audioEnabled: Bool, showCursor: Bool) async throws -> (width: Int, height: Int, scale: Double) {
         await stop()
 
-        var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        let matchDisplay: (SCDisplay) -> Bool = { d in
-            d.displayID == displayID || (displayID != 0 && CGDisplayMirrorsDisplay(d.displayID) == displayID)
+        let pickDisplay: (SCShareableContent) -> SCDisplay? = { content in
+            if let exact = content.displays.first(where: { $0.displayID == displayID }) {
+                return exact
+            }
+            if displayID != 0 {
+                return content.displays.first(where: { CGDisplayMirrorsDisplay($0.displayID) == displayID })
+            }
+            return nil
         }
-        var selectedDisplay = content.displays.first(where: matchDisplay)
+
+        var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        var selectedDisplay = pickDisplay(content)
 
         // Wait up to 1.5s for newly created CGVirtualDisplay to register in ScreenCaptureKit
         if selectedDisplay == nil && displayID != CGMainDisplayID() && displayID != 0 {
             for _ in 0..<10 {
                 try? await Task.sleep(nanoseconds: 150_000_000)
                 content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-                if let found = content.displays.first(where: matchDisplay) {
+                if let found = pickDisplay(content) {
                     selectedDisplay = found
                     break
                 }
