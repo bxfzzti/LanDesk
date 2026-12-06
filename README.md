@@ -1,14 +1,15 @@
-# LanDesk — 开源免费的 macOS 局域网原生远程桌面
+# LanDesk — 开源免费的 Mac 局域网原生远程桌面（支持 Mac & Windows 主控）
 
 官方网站与下载地址：**[https://desk.dayai.vip](https://desk.dayai.vip)**
 
-零登录、零广告、零第三方服务器中转。专为 Mac 之间局域网互控打造，支持 **macOS 14+ 被控端（Universal: Apple Silicon + Intel）** 与 **macOS 11+ 主控端（Universal: Apple Silicon + Intel）**，老款 Intel Mac 也能 60fps 硬件解码顺畅运行。
+零登录、零广告、零第三方服务器中转。专为局域网低延迟控制 Mac 打造：被控端支持 **macOS 14+（Universal: Apple Silicon + Intel）**，主控端现已同时支持 **macOS 11+（Universal）** 与 **Windows 10/11 64 位（1.13 MB 绿色单文件 `LanDeskClient.exe`）**，老款 Intel Mac 与普通 Windows 笔记本都能满帧硬件解码顺畅控制。
 
 ---
 
 ## 核心特性
 
-- **VideoToolbox H.264 零 B 帧硬编 + IOSurface 零缓冲直出**：被控端 `ScreenCaptureKit` + `VideoToolbox` 硬件编码；主控端 `VTDecompressionSession` → `BGRA IOSurface` → `CALayer.contents` 直接渲染，彻底消除拖动窗口虚影与队列卡顿。
+- **原生 Windows 客户端连 Mac（`LanDeskClient.exe`）**：仅 **1.13 MB** 绿色单文件免安装、零外部 DLL 依赖；内置 Direct3D 11 + Media Foundation H.264 硬解、WASAPI 声音同步、mDNS 局域网自动发现、**默认 `Ctrl ↔ ⌘` 键位互换**（直接用 `Ctrl+C / V / Z` 操作 Mac）、拖拽传文件以及 Tailscale IP 外网直连。
+- **VideoToolbox H.264 零 B 帧硬编 + IOSurface 零缓冲直出**：被控端 `ScreenCaptureKit` + `VideoToolbox` 硬件编码；Mac 主控端 `VTDecompressionSession` → `420v NV12 IOSurface` → `CALayer.contents` 零拷贝直出（支持「❄️ 清凉」1080p/30fps/10M 一键降温模式），彻底消除拖窗虚影与队列堆积。
 - **局域网端到端 TLS 加密**：基于苹果原生 `Network.framework` TLS 1.2 (`TLS_PSK_WITH_AES_128_GCM_SHA256`)，无需任何付费开发者证书，画面、键盘输入、剪贴板与文件全程加密传输。
 - **自适应 1:1 Retina 虚拟屏**：自动按主控 Mac 真实屏幕像素比例（16:10 / 16:9 / 刘海屏）动态创建虚拟显示器并镜像桌面，解决「无显示器 Mac mini」或「比例不一致黑边/发虚」问题；也支持在多台物理显示器之间一键切换。
 - **类似 AirDrop 的信任设备弹窗**：新设备接入可在被控端弹窗选择 **「允许一次 / 始终信任 / 拒绝」**；或通过 6 位配对码连接并保存设备信任令牌，下次免密秒连。

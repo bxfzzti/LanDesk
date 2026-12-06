@@ -44,7 +44,7 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
     self = [super init];
     if (self) {
         _netQueue = dispatch_queue_create("com.landesk.client.net", DISPATCH_QUEUE_SERIAL);
-        dispatch_queue_attr_t vAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        dispatch_queue_attr_t vAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
         _videoQueue = dispatch_queue_create("com.landesk.client.video", vAttr);
         _recvBuffer = [NSMutableData data];
         _hosts = [NSMutableArray array];

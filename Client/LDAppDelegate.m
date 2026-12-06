@@ -37,6 +37,7 @@
 @property (nonatomic, strong) NSPopUpButton *hudBitratePopup;
 @property (nonatomic, strong) NSPopUpButton *hudResPopup;
 @property (nonatomic, strong) NSPopUpButton *hudDisplayPopup;
+@property (nonatomic, strong) NSButton *hudCoolBtn;
 @property (nonatomic, strong) NSButton *hudVirtualDisplayBtn;
 @property (nonatomic, strong) NSButton *hudFillBtn;
 @property (nonatomic, strong) NSButton *hudFullscreenBtn;
@@ -58,6 +59,7 @@
 @property (nonatomic, assign) BOOL sessionClipboardOn;
 @property (nonatomic, assign) BOOL sessionRemoteCursor;
 @property (nonatomic, assign) BOOL sessionFillScreen;
+@property (nonatomic, assign) BOOL sessionCoolMode;
 
 // Auto-reconnect state
 @property (nonatomic, strong, nullable) nw_endpoint_t lastEndpoint;
@@ -358,9 +360,9 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
     [root addSubview:qLbl];
 
     self.bitratePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(92, 164, 152, 26) pullsDown:NO];
-    [self.bitratePopup addItemsWithTitles:@[@"15 Mbps（省流）", @"25 Mbps（流畅推荐）", @"35 Mbps（锐利）", @"50 Mbps（无损内网）"]];
-    NSInteger bIdx = [ud objectForKey:kPrefBitrateIdx] ? [ud integerForKey:kPrefBitrateIdx] : 1;
-    [self.bitratePopup selectItemAtIndex:MAX(0, MIN(3, bIdx))];
+    [self.bitratePopup addItemsWithTitles:@[@"10 Mbps（清凉省电）", @"15 Mbps（省流）", @"25 Mbps（流畅推荐）", @"35 Mbps（锐利）", @"50 Mbps（无损内网）"]];
+    NSInteger bIdx = [ud objectForKey:kPrefBitrateIdx] ? [ud integerForKey:kPrefBitrateIdx] : 2;
+    [self.bitratePopup selectItemAtIndex:MAX(0, MIN(4, bIdx))];
     [root addSubview:self.bitratePopup];
 
     self.fpsControl = [NSSegmentedControl segmentedControlWithLabels:@[@"30 fps", @"60 fps"]
@@ -433,8 +435,8 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
 #pragma mark - Connect Action
 
 - (int)selectedBitrateMbps {
-    const int vals[4] = {15, 25, 35, 50};
-    NSInteger idx = MAX(0, MIN(3, self.bitratePopup.indexOfSelectedItem));
+    const int vals[5] = {10, 15, 25, 35, 50};
+    NSInteger idx = MAX(0, MIN(4, self.bitratePopup.indexOfSelectedItem));
     return vals[idx];
 }
 
@@ -658,11 +660,16 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
     [hudStack addArrangedSubview:self.hudAudioBtn];
 
     self.hudBitratePopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    [self.hudBitratePopup addItemsWithTitles:@[@"15M", @"25M", @"35M", @"50M"]];
+    [self.hudBitratePopup addItemsWithTitles:@[@"10M", @"15M", @"25M", @"35M", @"50M"]];
     self.hudBitratePopup.controlSize = NSControlSizeSmall;
     self.hudBitratePopup.target = self;
     self.hudBitratePopup.action = @selector(changeHudBitrate);
     [hudStack addArrangedSubview:self.hudBitratePopup];
+
+    self.hudCoolBtn = [NSButton buttonWithTitle:@"❄️ 清凉" target:self action:@selector(toggleCoolMode)];
+    self.hudCoolBtn.bezelStyle = NSBezelStyleRounded;
+    self.hudCoolBtn.controlSize = NSControlSizeSmall;
+    [hudStack addArrangedSubview:self.hudCoolBtn];
 
     self.hudResPopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     [self.hudResPopup addItemsWithTitles:@[@"1080/1200p", @"2560p Retina", @"2880p 锐利", @"4K 超清"]];
@@ -792,6 +799,7 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
 #pragma mark - HUD Actions & Feedback
 
 - (void)showHudTemporarily {
+    self.hudBar.state = NSVisualEffectStateActive;
     self.hudBar.alphaValue = 1.0;
     self.hudBar.hidden = NO;
     [self.hudHideTimer invalidate];
@@ -809,6 +817,7 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
             self.hudBar.animator.alphaValue = 0.0;
         } completionHandler:^{
             if (self.hudBar.alphaValue < 0.05) {
+                self.hudBar.state = NSVisualEffectStateInactive;
                 self.hudBar.hidden = YES;
             }
         }];
@@ -838,6 +847,7 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
 - (void)refreshHudButtons {
     self.hudGrabBtn.title = self.grabber.grabActive ? @"⌘⇥ 穿透:开" : @"⌘⇥ 穿透:关";
     self.hudAudioBtn.title = self.sessionAudioMuted ? @"🔇" : @"🔊";
+    self.hudCoolBtn.title = self.sessionCoolMode ? @"❄️ 清凉:开" : @"❄️ 清凉";
     self.hudVirtualDisplayBtn.title = self.sessionVirtualDisplay ? @"自适应虚拟屏:开" : @"自适应虚拟屏:关";
     self.hudFillBtn.title = self.sessionFillScreen ? @"铺满全屏" : @"等比适应";
     BOOL inFull = (self.sessionWindow.styleMask & NSWindowStyleMaskFullScreen) != 0;
@@ -889,10 +899,32 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
 }
 
 - (void)changeHudBitrate {
-    const int vals[4] = {15, 25, 35, 50};
-    NSInteger idx = MAX(0, MIN(3, self.hudBitratePopup.indexOfSelectedItem));
+    const int vals[5] = {10, 15, 25, 35, 50};
+    NSInteger idx = MAX(0, MIN(4, self.hudBitratePopup.indexOfSelectedItem));
+    self.sessionCoolMode = NO;
     [self.network sendControlJSON:@{@"cmd": @"setQuality", @"bitrateMbps": @(vals[idx])}];
+    [self refreshHudButtons];
     [self showToast:[NSString stringWithFormat:@"码率已切换至 %d Mbps", vals[idx]] duration:2.0];
+    [self restoreVideoFocus];
+    [self showHudTemporarily];
+}
+
+- (void)toggleCoolMode {
+    self.sessionCoolMode = !self.sessionCoolMode;
+    if (self.sessionCoolMode) {
+        [self.hudResPopup selectItemAtIndex:0];
+        [self.hudBitratePopup selectItemAtIndex:0];
+        [self.network sendControlJSON:@{@"cmd": @"setResolution", @"maxWidth": @1920}];
+        [self.network sendControlJSON:@{@"cmd": @"setQuality", @"bitrateMbps": @10, @"fps": @30}];
+        [self showToast:@"❄️ 已开启清凉省电模式（1080/1200p · 30fps · 10M，大幅降温）" duration:3.0];
+    } else {
+        [self.hudResPopup selectItemAtIndex:1];
+        [self.hudBitratePopup selectItemAtIndex:2];
+        [self.network sendControlJSON:@{@"cmd": @"setResolution", @"maxWidth": @2560}];
+        [self.network sendControlJSON:@{@"cmd": @"setQuality", @"bitrateMbps": @25, @"fps": @60}];
+        [self showToast:@"已切回高清流畅模式（2560p · 60fps · 25M）" duration:2.5];
+    }
+    [self refreshHudButtons];
     [self restoreVideoFocus];
     [self showHudTemporarily];
 }

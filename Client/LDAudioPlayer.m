@@ -1,5 +1,6 @@
 #import "LDAudioPlayer.h"
 #import <AVFoundation/AVFoundation.h>
+#import <QuartzCore/QuartzCore.h>
 #import <stdatomic.h>
 
 @interface LDAudioPlayer ()
@@ -7,8 +8,10 @@
 @property (nonatomic, strong, nullable) AVAudioEngine *engine;
 @property (nonatomic, strong, nullable) AVAudioPlayerNode *playerNode;
 @property (nonatomic, strong) AVAudioFormat *format;
-@property (nonatomic, assign) BOOL running;
+@property (nonatomic, assign) BOOL enabled;
 @property (nonatomic, assign) BOOL needsRestart;
+@property (nonatomic, assign) CFTimeInterval lastAudioAt;
+@property (nonatomic, strong, nullable) dispatch_source_t idleTimer;
 @property (nonatomic, assign) atomic_int queuedBuffers;
 @end
 
@@ -36,7 +39,7 @@
 - (void)handleConfigChange:(NSNotification *)note {
     if (self.engine && note.object == self.engine) {
         dispatch_async(self.audioQueue, ^{
-            if (self.running) {
+            if (self.enabled) {
                 self.needsRestart = YES;
             }
         });
@@ -45,13 +48,31 @@
 
 - (void)start {
     dispatch_async(self.audioQueue, ^{
-        [self startLocked];
+        self.enabled = YES;
+        self.lastAudioAt = CACurrentMediaTime();
+        [self ensureIdleTimerLocked];
     });
 }
 
-- (void)startLocked {
-    if (self.running && self.engine.isRunning && !self.needsRestart) return;
-    [self stopLockedKeepingRunningFlag:NO];
+- (void)ensureIdleTimerLocked {
+    if (self.idleTimer) return;
+    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.audioQueue);
+    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), 2 * NSEC_PER_SEC, 500 * NSEC_PER_MSEC);
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(t, ^{
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+        if (self.engine && self.engine.isRunning && (CACurrentMediaTime() - self.lastAudioAt) >= 3.0) {
+            [self stopEngineLocked];
+        }
+    });
+    dispatch_resume(t);
+    self.idleTimer = t;
+}
+
+- (void)startEngineLocked {
+    if (self.engine && self.engine.isRunning && !self.needsRestart) return;
+    [self stopEngineLocked];
     self.needsRestart = NO;
 
     AVAudioEngine *eng = [[AVAudioEngine alloc] init];
@@ -72,19 +93,20 @@
     }
     self.engine = eng;
     self.playerNode = node;
-    self.running = YES;
 }
 
 - (void)stop {
     dispatch_sync(self.audioQueue, ^{
-        [self stopLockedKeepingRunningFlag:NO];
+        self.enabled = NO;
+        if (self.idleTimer) {
+            dispatch_source_cancel(self.idleTimer);
+            self.idleTimer = nil;
+        }
+        [self stopEngineLocked];
     });
 }
 
-- (void)stopLockedKeepingRunningFlag:(BOOL)keepRunning {
-    if (!keepRunning) {
-        self.running = NO;
-    }
+- (void)stopEngineLocked {
     self.needsRestart = NO;
     @try {
         [self.playerNode stop];
@@ -105,10 +127,11 @@
     }
 
     dispatch_async(self.audioQueue, ^{
-        if (!self.running || self.muted) return;
+        if (!self.enabled || self.muted) return;
+        self.lastAudioAt = CACurrentMediaTime();
         if (self.needsRestart || !self.engine || !self.engine.isRunning || !self.playerNode) {
-            [self startLocked];
-            if (!self.running || !self.engine.isRunning || !self.playerNode) return;
+            [self startEngineLocked];
+            if (!self.engine || !self.engine.isRunning || !self.playerNode) return;
         }
         if (atomic_load(&_queuedBuffers) >= 4) return;
 
