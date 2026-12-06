@@ -1,0 +1,35 @@
+#include <windows.h>
+
+#define IDI_APP_ICON 101
+
+IDI_APP_ICON ICON "landesk.ico"
+1 RT_MANIFEST "app.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 2,0,0,0
+ PRODUCTVERSION 2,0,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "LanDesk Open Source"
+            VALUE "FileDescription", "LanDesk Windows Client (macOS Remote Desktop)"
+            VALUE "FileVersion", "2.0.0.0"
+            VALUE "InternalName", "LanDeskClient.exe"
+            VALUE "LegalCopyright", "MIT License"
+            VALUE "OriginalFilename", "LanDeskClient.exe"
+            VALUE "ProductName", "LanDeskClient"
+            VALUE "ProductVersion", "2.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

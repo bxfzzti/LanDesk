@@ -1,0 +1,107 @@
+name: Build & Verify Windows Client
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'WindowsClient/**'
+      - 'Shared/**'
+      - '.github/workflows/build-windows.yml'
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure CMake (MSVC x64 Static Runtime)
+        run: |
+          cmake -S WindowsClient -B build-win -G "Visual Studio 17 2022" -A x64
+
+      - name: Build Release Binaries
+        run: |
+          cmake --build build-win --config Release --parallel
+
+      - name: Run Windows Unit & Media Foundation H.264 Tests
+        run: |
+          .\build-win\Release\LanDeskClientTests.exe
+
+      - name: Verify Zero Non-System DLL Dependencies
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vspath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vspath\VC\Tools\MSVC" -Filter dumpbin.exe -Recurse | Where-Object { $_.FullName -match "Hostx64\\x64" } | Select-Object -First 1 -ExpandProperty FullName
+          $deps = & $dumpbin /dependents .\build-win\Release\LanDeskClient.exe | Out-String
+          Write-Output $deps
+          if ($deps -match "VCRUNTIME|MSVCP|mbedtls|libssl|libcrypto") {
+            throw "Unexpected non-system DLL dependency detected!"
+          }
+          $exe = Get-Item .\build-win\Release\LanDeskClient.exe
+          Write-Output ("Built LanDeskClient.exe size: {0:N2} MB" -f ($exe.Length / 1MB))
+
+      - name: Package Portable Windows Release Zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path stage-win | Out-Null
+          Copy-Item .\build-win\Release\LanDeskClient.exe stage-win\LanDeskClient.exe
+          $lines = @(
+            'LanDesk Windows Client (Windows 10/11 64-bit Portable)',
+            '========================================================',
+            '',
+            'Usage:',
+            '1. Run LanDeskHost.app on your Mac (macOS 14+);',
+            '2. Double-click LanDeskClient.exe on Windows (zero DLL/runtime install needed);',
+            '3. Double-click your Mac in the LAN list, or enter LAN IP / .local / Tailscale IP;',
+            '4. Enter the 6-digit PIN (or leave empty to request popup approval on the Mac).',
+            '',
+            'Shortcuts & Tips:',
+            '- Ctrl <-> Command swap is enabled by default (Ctrl+C/V/Z work directly on Mac);',
+            '- Ctrl + Alt + Enter: Toggle fullscreen / windowed mode;',
+            '- Drag & drop files onto the remote screen to transfer to Mac ~/Downloads/LanDesk Transfers.',
+            '',
+            'Website & Updates: https://desk.dayai.vip/'
+          )
+          $lines -join "`r`n" | Set-Content -Path stage-win\README-Windows.txt -Encoding UTF8
+          Compress-Archive -Path stage-win\* -DestinationPath LanDeskClient-Windows-x64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LanDeskClient-Windows-x64
+          path: LanDeskClient-Windows-x64.zip
+
+  interop-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build macOS LanDeskHost
+        run: |
+          bash scripts/build.sh --release
+
+      - name: Build LanDeskInteropTest (mbedTLS 3.6.2)
+        run: |
+          cmake -S WindowsClient -B build-interop -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-interop --parallel
+
+      - name: Run Real mbedTLS <-> Apple Network.framework E2E Test
+        run: |
+          set -euo pipefail
+          HOST_BIN="./dist/LanDeskHost.app/Contents/MacOS/LanDeskHost"
+          LOG="/tmp/landesk_interop_host.log"
+          "$HOST_BIN" --selftest --port 0 --pin 654321 >"$LOG" 2>&1 &
+          HOST_PID=$!
+          trap 'kill $HOST_PID 2>/dev/null || true' EXIT
+
+          PORT=""
+          for _ in $(seq 1 40); do
+            if grep -q "LANDESK_SELFTEST_PORT=" "$LOG" 2>/dev/null; then
+              PORT="$(grep "LANDESK_SELFTEST_PORT=" "$LOG" | head -n1 | cut -d= -f2 | tr -d '\r\n')"
+              break
+            fi
+            sleep 0.25
+          done
+          echo "Selftest Host listening on port: $PORT"
+          test -n "$PORT"
+          ./build-interop/LanDeskInteropTest --e2e-host 127.0.0.1 "$PORT" 654321
