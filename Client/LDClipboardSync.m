@@ -26,9 +26,10 @@
     [self stop];
     self.lastChangeCount = NSPasteboard.generalPasteboard.changeCount;
     __weak typeof(self) weakSelf = self;
-    self.timer = [NSTimer scheduledTimerWithTimeInterval:0.4 repeats:YES block:^(NSTimer *timer) {
+    self.timer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
         [weakSelf poll];
     }];
+    self.timer.tolerance = 0.25;
 }
 
 - (void)stop {

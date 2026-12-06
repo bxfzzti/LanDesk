@@ -35,6 +35,7 @@
 @property (nonatomic, strong) NSButton *hudGrabBtn;
 @property (nonatomic, strong) NSButton *hudAudioBtn;
 @property (nonatomic, strong) NSPopUpButton *hudBitratePopup;
+@property (nonatomic, strong) NSButton *hudFpsBtn;
 @property (nonatomic, strong) NSPopUpButton *hudResPopup;
 @property (nonatomic, strong) NSPopUpButton *hudDisplayPopup;
 @property (nonatomic, strong) NSButton *hudCoolBtn;
@@ -60,6 +61,7 @@
 @property (nonatomic, assign) BOOL sessionRemoteCursor;
 @property (nonatomic, assign) BOOL sessionFillScreen;
 @property (nonatomic, assign) BOOL sessionCoolMode;
+@property (nonatomic, assign) int sessionFps;
 
 // Auto-reconnect state
 @property (nonatomic, strong, nullable) nw_endpoint_t lastEndpoint;
@@ -183,6 +185,7 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
         CGFloat sh = MAX(480.0, [info[@"screenHeight"] doubleValue]);
         self.sessionVirtualDisplay = [info[@"virtualDisplayActive"] boolValue];
         self.sessionRemoteCursor = info[@"showRemoteCursor"] ? [info[@"showRemoteCursor"] boolValue] : NO;
+        self.sessionFps = ([info[@"fps"] intValue] == 30) ? 30 : 60;
         BOOL axGranted = info[@"accessibilityGranted"] ? [info[@"accessibilityGranted"] boolValue] : YES;
 
         BOOL alreadyInSession = (self.sessionWindow != nil && self.sessionWindow.isVisible);
@@ -632,7 +635,7 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
     NSStackView *hudStack = [[NSStackView alloc] init];
     hudStack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     hudStack.alignment = NSLayoutAttributeCenterY;
-    hudStack.spacing = 4;
+    hudStack.spacing = 3;
     hudStack.edgeInsets = NSEdgeInsetsMake(4, 8, 4, 8);
     hudStack.translatesAutoresizingMaskIntoConstraints = NO;
     [self.hudBar addSubview:hudStack];
@@ -672,6 +675,12 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
     self.hudBitratePopup.target = self;
     self.hudBitratePopup.action = @selector(changeHudBitrate);
     [hudStack addArrangedSubview:self.hudBitratePopup];
+
+    self.hudFpsBtn = [NSButton buttonWithTitle:@"60fps" target:self action:@selector(toggleHudFps)];
+    self.hudFpsBtn.bezelStyle = NSBezelStyleRounded;
+    self.hudFpsBtn.controlSize = NSControlSizeSmall;
+    self.hudFpsBtn.toolTip = @"在 60fps 与 30fps 之间切换（保留当前分辨率，30fps 更省电降温）";
+    [hudStack addArrangedSubview:self.hudFpsBtn];
 
     self.hudCoolBtn = [NSButton buttonWithTitle:@"❄️清凉" target:self action:@selector(toggleCoolMode)];
     self.hudCoolBtn.bezelStyle = NSBezelStyleRounded;
@@ -815,6 +824,7 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
     self.hudBar.state = NSVisualEffectStateActive;
     self.hudBar.alphaValue = 1.0;
     self.hudBar.hidden = NO;
+    [self updateTelemetryText];
     [self.hudHideTimer invalidate];
     __weak typeof(self) weakSelf = self;
     self.hudHideTimer = [NSTimer scheduledTimerWithTimeInterval:3.2 repeats:NO block:^(NSTimer *timer) {
@@ -848,6 +858,7 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
 }
 
 - (void)updateTelemetryText {
+    if (self.hudBar.hidden) return;
     NSString *decTag = self.videoView.usingHardwareDecode ? @"HW" : @"SW";
     NSString *host = self.remoteHostName ?: @"远程 Mac";
     if ([host hasSuffix:@".local"] && host.length > 6) {
@@ -864,6 +875,7 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
 - (void)refreshHudButtons {
     self.hudGrabBtn.title = self.grabber.grabActive ? @"⌘⇥:开" : @"⌘⇥:关";
     self.hudAudioBtn.title = self.sessionAudioMuted ? @"🔇" : @"🔊";
+    self.hudFpsBtn.title = (self.sessionFps == 30) ? @"30fps" : @"60fps";
     self.hudCoolBtn.title = self.sessionCoolMode ? @"❄️清凉:开" : @"❄️清凉";
     self.hudVirtualDisplayBtn.title = self.sessionVirtualDisplay ? @"虚拟屏:开" : @"虚拟屏:关";
     self.hudFillBtn.title = self.sessionFillScreen ? @"铺满" : @"适应";
@@ -926,15 +938,27 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
     [self showHudTemporarily];
 }
 
+- (void)toggleHudFps {
+    self.sessionFps = (self.sessionFps == 30) ? 60 : 30;
+    self.sessionCoolMode = NO;
+    [self.network sendControlJSON:@{@"cmd": @"setQuality", @"fps": @(self.sessionFps)}];
+    [self refreshHudButtons];
+    [self showToast:[NSString stringWithFormat:@"帧率已切换至 %d fps（保留当前分辨率）", self.sessionFps] duration:2.2];
+    [self restoreVideoFocus];
+    [self showHudTemporarily];
+}
+
 - (void)toggleCoolMode {
     self.sessionCoolMode = !self.sessionCoolMode;
     if (self.sessionCoolMode) {
+        self.sessionFps = 30;
         [self.hudResPopup selectItemAtIndex:0];
         [self.hudBitratePopup selectItemAtIndex:0];
         [self.network sendControlJSON:@{@"cmd": @"setResolution", @"maxWidth": @1920}];
         [self.network sendControlJSON:@{@"cmd": @"setQuality", @"bitrateMbps": @10, @"fps": @30}];
         [self showToast:@"❄️ 已开启清凉省电模式（1080/1200p · 30fps · 10M，大幅降温）" duration:3.0];
     } else {
+        self.sessionFps = 60;
         [self.hudResPopup selectItemAtIndex:1];
         [self.hudBitratePopup selectItemAtIndex:2];
         [self.network sendControlJSON:@{@"cmd": @"setResolution", @"maxWidth": @2560}];

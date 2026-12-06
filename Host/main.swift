@@ -156,6 +156,16 @@ private func runHostComponentSelfTests(h264OutPath: String) -> Int32 {
     assertHost(!ScreenCaptureManager.isSilentPCM(noisyPcm), "audible PCM buffer must pass silence gate")
     print("PASS: Host ScreenCaptureManager audio silence gate verified")
 
+    // 1c. Adaptive Idle Frame-Rate Pacing (VFR) Verification
+    let baseNs: UInt64 = 100_000_000_000
+    assertHost(ScreenCaptureManager.shouldEmitFrame(nowNs: baseNs, lastInputNs: baseNs, lastEmitNs: 0, configuredFps: 60), "first frame must emit")
+    assertHost(ScreenCaptureManager.shouldEmitFrame(nowNs: baseNs + 200_000_000, lastInputNs: baseNs, lastEmitNs: baseNs + 184_000_000, configuredFps: 60), "active input (0.2s idle) must allow full 60fps")
+    assertHost(!ScreenCaptureManager.shouldEmitFrame(nowNs: baseNs + 3_000_000_000, lastInputNs: baseNs, lastEmitNs: baseNs + 2_980_000_000, configuredFps: 60), "short idle (3.0s) must throttle 20ms interval")
+    assertHost(ScreenCaptureManager.shouldEmitFrame(nowNs: baseNs + 3_000_000_000, lastInputNs: baseNs, lastEmitNs: baseNs + 2_930_000_000, configuredFps: 60), "short idle (3.0s) must allow 70ms interval (~15fps)")
+    assertHost(!ScreenCaptureManager.shouldEmitFrame(nowNs: baseNs + 10_000_000_000, lastInputNs: baseNs, lastEmitNs: baseNs + 9_930_000_000, configuredFps: 60), "long idle (10.0s) must throttle 70ms interval")
+    assertHost(ScreenCaptureManager.shouldEmitFrame(nowNs: baseNs + 10_000_000_000, lastInputNs: baseNs, lastEmitNs: baseNs + 9_890_000_000, configuredFps: 60), "long idle (10.0s) must allow 110ms interval (~10fps)")
+    print("PASS: Host ScreenCaptureManager adaptive VFR idle pacing verified")
+
     // 2. Real InputInjector Modifier Non-Stick Verification
     let injector = InputInjector()
     let cmdMask = UInt64(NSEvent.ModifierFlags.command.rawValue)

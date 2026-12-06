@@ -316,6 +316,7 @@ final class HostServer {
             sess.send(type: UInt8(LDMsgPong.rawValue), flags: 0, payload: payload, tsMs: header.timestampMs, isVideoDelta: false)
         case LDMsgMouseEvent:
             guard sess.authenticated, !selfTestMode else { return }
+            capture.noteUserInput()
             payload.withUnsafeBytes { raw in
                 guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
                 var ev = LDMousePayload()
@@ -325,6 +326,7 @@ final class HostServer {
             }
         case LDMsgKeyEvent:
             guard sess.authenticated, !selfTestMode else { return }
+            capture.noteUserInput()
             payload.withUnsafeBytes { raw in
                 guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
                 var ev = LDKeyPayload()

@@ -59,10 +59,48 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
     private(set) var pixelHeight: Int = 1080
     private(set) var scaleFactor: Double = 1.0
     private var silentAudioStreak: Int = 0
+    private let pacingLock = NSLock()
+    private var lastInputAtNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    private var lastEncodedFrameAtNs: UInt64 = 0
+    private var configuredFps: Int = 60
 
     var onVideoFrame: ((CVPixelBuffer, CMTime, UInt32) -> Void)?
     var onAudioPCM: ((Data, UInt32) -> Void)?
     var onError: ((String) -> Void)?
+
+    private func resetPacingState(fps: Int) {
+        pacingLock.lock()
+        configuredFps = fps
+        lastEncodedFrameAtNs = 0
+        lastInputAtNs = DispatchTime.now().uptimeNanoseconds
+        pacingLock.unlock()
+    }
+
+    func noteUserInput() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        pacingLock.lock()
+        lastInputAtNs = now
+        pacingLock.unlock()
+    }
+
+    static func shouldEmitFrame(nowNs: UInt64, lastInputNs: UInt64, lastEmitNs: UInt64, configuredFps: Int) -> Bool {
+        if lastEmitNs == 0 {
+            return true
+        }
+        let idleNs = nowNs >= lastInputNs ? (nowNs - lastInputNs) : 0
+        if idleNs < 1_500_000_000 {
+            return true
+        }
+        let minIntervalNs: UInt64
+        if idleNs < 8_000_000_000 {
+            if configuredFps <= 15 { return true }
+            minIntervalNs = 66_000_000 // ~15 fps during short passive watch
+        } else {
+            minIntervalNs = 100_000_000 // ~10 fps during long idle watch
+        }
+        let elapsed = nowNs >= lastEmitNs ? (nowNs - lastEmitNs) : minIntervalNs
+        return elapsed >= minIntervalNs
+    }
 
     static func isSilentPCM(_ data: Data) -> Bool {
         let sampleCount = data.count / MemoryLayout<Int16>.size
@@ -173,6 +211,7 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         try await newStream.startCapture()
         self.stream = newStream
         self.silentAudioStreak = 0
+        resetPacingState(fps: fps)
         return (capW, capH, self.scaleFactor)
     }
 
@@ -188,12 +227,30 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         guard CMSampleBufferIsValid(sampleBuffer) else { return }
         if outputType == .screen {
             guard let statusArray = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-                  let statusRaw = statusArray.first?[.status] as? Int,
+                  let info = statusArray.first,
+                  let statusRaw = info[.status] as? Int,
                   let status = SCFrameStatus(rawValue: statusRaw),
                   status == .complete else {
                 return
             }
             guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            pacingLock.lock()
+            let hasEmittedFirst = (lastEncodedFrameAtNs != 0)
+            if hasEmittedFirst, let dirty = info[.dirtyRects] as? [Any], dirty.isEmpty {
+                pacingLock.unlock()
+                return
+            }
+            let allow = Self.shouldEmitFrame(nowNs: nowNs, lastInputNs: lastInputAtNs, lastEmitNs: lastEncodedFrameAtNs, configuredFps: configuredFps)
+            if allow {
+                lastEncodedFrameAtNs = nowNs
+            }
+            pacingLock.unlock()
+            if !allow {
+                return
+            }
+
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             onVideoFrame?(pb, pts, currentTimestampMs())
         } else if outputType == .audio {
