@@ -99,7 +99,7 @@ bool VideoDecoder::init(D3D11Renderer* renderer, std::string& outError) {
         codecApi->SetValue(&CODECAPI_AVLowLatencyMode, &v);
     }
 
-    if (!configureTypes()) {
+    if (!configureInputType() || !selectNv12OutputType()) {
         outError = "配置 H.264 / NV12 媒体类型失败";
         return false;
     }
@@ -126,14 +126,16 @@ void VideoDecoder::shutdown() {
     needSpsPps_ = true;
 }
 
-bool VideoDecoder::configureTypes() {
+bool VideoDecoder::configureInputType() {
     ComPtr<IMFMediaType> inType;
     if (FAILED(MFCreateMediaType(&inType))) return false;
     inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     inType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
     inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    if (FAILED(mft_->SetInputType(0, inType.Get(), 0))) return false;
+    return SUCCEEDED(mft_->SetInputType(0, inType.Get(), 0));
+}
 
+bool VideoDecoder::selectNv12OutputType() {
     for (DWORD idx = 0; ; ++idx) {
         ComPtr<IMFMediaType> avail;
         HRESULT hr = mft_->GetOutputAvailableType(0, idx, &avail);
@@ -225,6 +227,13 @@ bool VideoDecoder::decodeFrame(const std::vector<uint8_t>& avccFrame, bool isKey
     return true;
 }
 
+void VideoDecoder::flush() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (!mft_) return;
+    mft_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+    drainOutputs();
+}
+
 void VideoDecoder::drainOutputs() {
     while (true) {
         MFT_OUTPUT_STREAM_INFO info{};
@@ -239,8 +248,8 @@ void VideoDecoder::drainOutputs() {
 
         if (!mftProvidesSamples) {
             if (FAILED(MFCreateSample(&outSample))) break;
+            DWORD cb = std::max<DWORD>(info.cbSize, std::max<DWORD>(65536u, defaultStride_ * texH_ * 3 / 2));
             ComPtr<IMFMediaBuffer> buf;
-            DWORD cb = std::max<DWORD>(info.cbSize, std::max<DWORD>(1u, defaultStride_ * texH_ * 3 / 2));
             if (FAILED(MFCreateMemoryBuffer(cb, &buf))) break;
             outSample->AddBuffer(buf.Get());
             outBuf.pSample = outSample.Get();
@@ -251,7 +260,7 @@ void VideoDecoder::drainOutputs() {
         if (outBuf.pEvents) outBuf.pEvents->Release();
 
         if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-            configureTypes();
+            selectNv12OutputType();
             if (outBuf.pSample && mftProvidesSamples) outBuf.pSample->Release();
             continue;
         }

@@ -198,6 +198,9 @@ void testWindowsMftDecoder() {
         };
         bool fed1 = dec.decodeFrame(avcc, true, 0);
         bool fed2 = dec.decodeFrame(avcc, true, 16);
+        dec.flush();
+        std::printf("   MFT decode stats: fed=(%d,%d) decodedCount=%d dims=%ux%u\n",
+                    fed1 ? 1 : 0, fed2 ? 1 : 0, decodedCount, decW, decH);
         check(fed1 && fed2, "MFT ProcessInput on real H.264 IDR frames");
         check(decodedCount >= 1 && decW == 64 && decH == 64, "MFT decoded 64x64 NV12 frame");
     }
@@ -359,6 +362,7 @@ int runE2EAgainstHost(const std::string& host, uint16_t port, const std::string&
 } // namespace
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     testProtocolStructs();
     testJsonAndWelcome();
     testH264AvccToAnnexB();

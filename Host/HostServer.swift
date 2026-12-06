@@ -38,7 +38,17 @@ final class HostServer {
     private let selfTestMode: Bool
     private let overridePin: String?
     private let overridePort: UInt16?
+    private let cachedHostName: String = HostServer.fastLocalHostName()
     private var selfTestTrustTokens: [String: String] = [:]
+
+    private static func fastLocalHostName() -> String {
+        var buf = [CChar](repeating: 0, count: 256)
+        if gethostname(&buf, buf.count - 1) == 0 {
+            let s = String(cString: buf)
+            if !s.isEmpty { return s }
+        }
+        return "Mac"
+    }
     private var preferredClientPixelWidth: Int = 0
     private var preferredClientPixelHeight: Int = 0
     private var selectedDisplayID: CGDirectDisplayID = 0
@@ -133,8 +143,7 @@ final class HostServer {
         let l = try NWListener(using: params, on: nwPort)
 
         if !selfTestMode {
-            let hostName = ProcessInfo.processInfo.hostName
-            l.service = NWListener.Service(name: hostName, type: LD_BONJOUR_TYPE)
+            l.service = NWListener.Service(name: cachedHostName, type: LD_BONJOUR_TYPE)
         }
 
         l.stateUpdateHandler = { [weak self] state in
@@ -597,7 +606,7 @@ final class HostServer {
     ) {
         var obj: [String: Any] = [
             "ok": ok,
-            "hostName": ProcessInfo.processInfo.hostName,
+            "hostName": cachedHostName,
             "screenWidth": screenW,
             "screenHeight": screenH,
             "scaleFactor": scale,

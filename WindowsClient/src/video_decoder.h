@@ -36,6 +36,7 @@ public:
 
     void applyConfig(const std::vector<uint8_t>& configData);
     bool decodeFrame(const std::vector<uint8_t>& avccFrame, bool isKeyframe, uint32_t tsMs);
+    void flush();
 
     bool usingHardwareDecode() const { return hardwareDecode_.load(); }
     UINT activeWidth() const { return activeW_.load(); }
@@ -45,7 +46,8 @@ public:
     std::function<void(UINT width, UINT height, bool hardware)> onFrameDecoded;
 
 private:
-    bool configureTypes();
+    bool configureInputType();
+    bool selectNv12OutputType();
     bool updateOutputFormat();
     void drainOutputs();
 
