@@ -92,11 +92,13 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
             return true
         }
         let minIntervalNs: UInt64
-        if idleNs < 8_000_000_000 {
+        if idleNs < 6_000_000_000 {
             if configuredFps <= 15 { return true }
             minIntervalNs = 66_000_000 // ~15 fps during short passive watch
+        } else if idleNs < 15_000_000_000 {
+            minIntervalNs = 125_000_000 // ~8 fps during medium idle watch
         } else {
-            minIntervalNs = 100_000_000 // ~10 fps during long idle watch
+            minIntervalNs = 250_000_000 // ~4 fps during long idle watch
         }
         let elapsed = nowNs >= lastEmitNs ? (nowNs - lastEmitNs) : minIntervalNs
         return elapsed >= minIntervalNs

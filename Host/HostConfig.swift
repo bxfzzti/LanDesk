@@ -226,6 +226,7 @@ final class HostConfig {
             let plist: [String: Any] = [
                 "Label": "com.landesk.host",
                 "ProgramArguments": [exe],
+                "LimitLoadToSessionType": ["Aqua"],
                 "RunAtLoad": true,
                 "KeepAlive": false
             ]

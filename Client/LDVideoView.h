@@ -18,6 +18,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) void (^onNeedKeyframe)(void);
 @property (nonatomic, copy, nullable) void (^onStatsUpdated)(int fps, double mbps);
 @property (nonatomic, copy, nullable) void (^onMouseNearTop)(BOOL nearTop);
+@property (nonatomic, copy, nullable) void (^onDecodeModeChanged)(BOOL usingHardware);
 
 - (void)applyVideoConfig:(NSData *)configData;
 - (void)enqueueVideoFrame:(NSData *)frameData isKeyframe:(BOOL)isKeyframe tsMs:(uint32_t)tsMs;

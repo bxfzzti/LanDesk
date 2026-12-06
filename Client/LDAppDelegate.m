@@ -62,6 +62,9 @@
 @property (nonatomic, assign) BOOL sessionFillScreen;
 @property (nonatomic, assign) BOOL sessionCoolMode;
 @property (nonatomic, assign) int sessionFps;
+@property (nonatomic, assign) BOOL remoteScreenLocked;
+@property (nonatomic, assign) BOOL remoteSecureInput;
+@property (nonatomic, assign) BOOL autoCoolAppliedForSW;
 
 // Auto-reconnect state
 @property (nonatomic, strong, nullable) nw_endpoint_t lastEndpoint;
@@ -86,6 +89,7 @@ static NSString *const kPrefAudioOn     = @"ld.client.audioOn";
 static NSString *const kPrefAutoFull    = @"ld.client.autoFullScreen";
 static NSString *const kPrefFillScreen  = @"ld.client.fillScreen";
 static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
+static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
 
 @implementation LDAppDelegate
 
@@ -186,6 +190,8 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
         self.sessionVirtualDisplay = [info[@"virtualDisplayActive"] boolValue];
         self.sessionRemoteCursor = info[@"showRemoteCursor"] ? [info[@"showRemoteCursor"] boolValue] : NO;
         self.sessionFps = ([info[@"fps"] intValue] == 30) ? 30 : 60;
+        self.remoteScreenLocked = [info[@"screenLocked"] boolValue];
+        self.remoteSecureInput = [info[@"secureInput"] boolValue];
         BOOL axGranted = info[@"accessibilityGranted"] ? [info[@"accessibilityGranted"] boolValue] : YES;
 
         BOOL alreadyInSession = (self.sessionWindow != nil && self.sessionWindow.isVisible);
@@ -193,6 +199,7 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
             self.videoView.remoteResolution = CGSizeMake(sw, sh);
             self.videoView.hideLocalCursor = self.sessionRemoteCursor;
             [self refreshHudButtons];
+            [self updateTelemetryText];
             if (err.length > 0) {
                 [self showToast:err duration:5.0];
             } else {
@@ -202,10 +209,19 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
         }
 
         [self openSessionWindowWithResolution:CGSizeMake(sw, sh)];
+        if (self.sessionCoolMode) {
+            self.sessionFps = 30;
+            [self.hudResPopup selectItemAtIndex:0];
+            [self.hudBitratePopup selectItemAtIndex:0];
+            [self.network sendControlJSON:@{@"cmd": @"setResolution", @"maxWidth": @1920}];
+            [self refreshHudButtons];
+        }
         if (err.length > 0) {
             [self showToast:err duration:6.0];
         } else if (!axGranted) {
             [self showToast:@"被控端未授予「辅助功能」权限，当前无法键鼠输入！请在被控端 系统设置 → 隐私与安全性 → 辅助功能 勾选 LanDeskHost" duration:8.0];
+        } else if (self.remoteScreenLocked) {
+            [self showToast:@"🔒 被控端当前处于锁屏界面（若无法直接输密码，需先在本机/被控端解锁，或运行 LoginWindow 安装脚本）" duration:6.0];
         } else {
             [self showToast:[NSString stringWithFormat:@"已连接 %@（%d×%d · 🔒 TLS 加密 · 移至顶部可唤出工具栏）", self.remoteHostName, (int)sw, (int)sh] duration:3.5];
         }
@@ -257,6 +273,26 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
         if (!self) return;
         self.currentRttMs = rttMs;
         [self updateTelemetryText];
+    };
+
+    self.network.onControlJSON = ^(NSDictionary *obj) {
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+        NSString *ev = obj[@"event"];
+        if ([ev isEqualToString:@"sessionState"]) {
+            BOOL wasLocked = self.remoteScreenLocked;
+            BOOL nowLocked = [obj[@"screenLocked"] boolValue];
+            BOOL nowSecure = [obj[@"secureInput"] boolValue];
+            self.remoteScreenLocked = nowLocked;
+            self.remoteSecureInput = nowSecure;
+            if (nowLocked && !wasLocked) {
+                [self showHudTemporarily];
+                [self showToast:@"🔒 被控端已锁屏（macOS 安全输入下可能无法直接输入密码）" duration:5.0];
+            } else if (!nowLocked && wasLocked) {
+                [self showToast:@"🔓 被控端已解锁，画面已恢复" duration:2.5];
+            }
+            [self updateTelemetryText];
+        }
     };
 
     self.clipboardSync.onLocalChange = ^(uint8_t kind, NSData *content) {
@@ -397,6 +433,7 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
     [root addSubview:self.trustDeviceCheck];
 
     self.sessionFillScreen = [ud objectForKey:kPrefFillScreen] ? [ud boolForKey:kPrefFillScreen] : NO;
+    self.sessionCoolMode = [ud boolForKey:kPrefCoolMode];
 
     // Connect Button + Status
     self.connectBtn = [NSButton buttonWithTitle:@"立即连接远程 Mac" target:self action:@selector(onConnectClicked)];
@@ -483,6 +520,13 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
     self.userInitiatedDisconnect = NO;
     self.sessionWasEstablished = NO;
     self.reconnectAttempts = 0;
+    self.autoCoolAppliedForSW = NO;
+    self.remoteScreenLocked = NO;
+    self.remoteSecureInput = NO;
+    if (self.sessionCoolMode) {
+        mbps = 10;
+        fps = 30;
+    }
     self.lastManualHost = manualIP;
     self.lastManualPort = (uint16_t)port;
     self.lastPin = pin;
@@ -605,6 +649,19 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
     self.videoView.onMouseNearTop = ^(BOOL nearTop) {
         if (nearTop) {
             [weakSelf showHudTemporarily];
+        }
+    };
+    self.videoView.onDecodeModeChanged = ^(BOOL usingHardware) {
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+        [self updateTelemetryText];
+        if (!usingHardware && !self.autoCoolAppliedForSW) {
+            self.autoCoolAppliedForSW = YES;
+            if (!self.sessionCoolMode) {
+                [self applyCoolModeEnabled:YES persist:NO showDefaultToast:NO];
+            }
+            [self showHudTemporarily];
+            [self showToast:@"⚠️ 当前为 CPU 软解 (SW)，已自动开启清凉模式（1080p·30fps·10M）防发热" duration:5.0];
         }
     };
     self.videoView.onFilesDropped = ^(NSArray<NSURL *> *urls) {
@@ -864,12 +921,14 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
     if ([host hasSuffix:@".local"] && host.length > 6) {
         host = [host substringToIndex:(host.length - 6)];
     }
-    self.hudTelemetry.stringValue = [NSString stringWithFormat:@"🔒 %@ | %.0f ms | %d fps | %.1f Mbps | %@",
+    NSString *lockSuffix = self.remoteScreenLocked ? @" | 🔒已锁屏" : (self.remoteSecureInput ? @" | 🔐安全输入" : @"");
+    self.hudTelemetry.stringValue = [NSString stringWithFormat:@"🔒 %@ | %.0f ms | %d fps | %.1f Mbps | %@%@",
                                      host,
                                      self.currentRttMs,
                                      self.currentFps,
                                      self.currentMbps,
-                                     decTag];
+                                     decTag,
+                                     lockSuffix];
 }
 
 - (void)refreshHudButtons {
@@ -931,6 +990,7 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
     const int vals[5] = {10, 15, 25, 35, 50};
     NSInteger idx = MAX(0, MIN(4, self.hudBitratePopup.indexOfSelectedItem));
     self.sessionCoolMode = NO;
+    [NSUserDefaults.standardUserDefaults setBool:NO forKey:kPrefCoolMode];
     [self.network sendControlJSON:@{@"cmd": @"setQuality", @"bitrateMbps": @(vals[idx])}];
     [self refreshHudButtons];
     [self showToast:[NSString stringWithFormat:@"码率已切换至 %d Mbps", vals[idx]] duration:2.0];
@@ -941,6 +1001,7 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
 - (void)toggleHudFps {
     self.sessionFps = (self.sessionFps == 30) ? 60 : 30;
     self.sessionCoolMode = NO;
+    [NSUserDefaults.standardUserDefaults setBool:NO forKey:kPrefCoolMode];
     [self.network sendControlJSON:@{@"cmd": @"setQuality", @"fps": @(self.sessionFps)}];
     [self refreshHudButtons];
     [self showToast:[NSString stringWithFormat:@"帧率已切换至 %d fps（保留当前分辨率）", self.sessionFps] duration:2.2];
@@ -948,24 +1009,35 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
     [self showHudTemporarily];
 }
 
-- (void)toggleCoolMode {
-    self.sessionCoolMode = !self.sessionCoolMode;
-    if (self.sessionCoolMode) {
+- (void)applyCoolModeEnabled:(BOOL)enabled persist:(BOOL)persist showDefaultToast:(BOOL)showToast {
+    self.sessionCoolMode = enabled;
+    if (persist) {
+        [NSUserDefaults.standardUserDefaults setBool:enabled forKey:kPrefCoolMode];
+    }
+    if (enabled) {
         self.sessionFps = 30;
         [self.hudResPopup selectItemAtIndex:0];
         [self.hudBitratePopup selectItemAtIndex:0];
         [self.network sendControlJSON:@{@"cmd": @"setResolution", @"maxWidth": @1920}];
         [self.network sendControlJSON:@{@"cmd": @"setQuality", @"bitrateMbps": @10, @"fps": @30}];
-        [self showToast:@"❄️ 已开启清凉省电模式（1080/1200p · 30fps · 10M，大幅降温）" duration:3.0];
+        if (showToast) {
+            [self showToast:@"❄️ 已开启清凉省电模式（1080/1200p · 30fps · 10M，大幅降温）" duration:3.0];
+        }
     } else {
         self.sessionFps = 60;
         [self.hudResPopup selectItemAtIndex:1];
         [self.hudBitratePopup selectItemAtIndex:2];
         [self.network sendControlJSON:@{@"cmd": @"setResolution", @"maxWidth": @2560}];
         [self.network sendControlJSON:@{@"cmd": @"setQuality", @"bitrateMbps": @25, @"fps": @60}];
-        [self showToast:@"已切回高清流畅模式（2560p · 60fps · 25M）" duration:2.5];
+        if (showToast) {
+            [self showToast:@"已切回高清流畅模式（2560p · 60fps · 25M）" duration:2.5];
+        }
     }
     [self refreshHudButtons];
+}
+
+- (void)toggleCoolMode {
+    [self applyCoolModeEnabled:!self.sessionCoolMode persist:YES showDefaultToast:YES];
     [self restoreVideoFocus];
     [self showHudTemporarily];
 }
@@ -1005,7 +1077,10 @@ static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
 - (void)changeHudResolution {
     const int widths[4] = {1920, 2560, 2880, 3840};
     NSInteger idx = MAX(0, MIN(3, self.hudResPopup.indexOfSelectedItem));
+    self.sessionCoolMode = NO;
+    [NSUserDefaults.standardUserDefaults setBool:NO forKey:kPrefCoolMode];
     [self.network sendControlJSON:@{@"cmd": @"setResolution", @"maxWidth": @(widths[idx])}];
+    [self refreshHudButtons];
     [self showToast:[NSString stringWithFormat:@"正在切换分辨率宽度至 %dpx...", widths[idx]] duration:2.0];
     [self restoreVideoFocus];
     [self showHudTemporarily];

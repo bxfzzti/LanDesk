@@ -294,13 +294,20 @@ static void LDDecodeOutputCallback(
             if (cst == noErr && sess) {
                 VTSessionSetProperty(sess, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
                 CFBooleanRef hwProp = NULL;
+                BOOL hw = NO;
                 if (VTSessionCopyProperty(sess, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, kCFAllocatorDefault, &hwProp) == noErr && hwProp) {
-                    self.usingHardwareDecode = (hwProp == kCFBooleanTrue);
+                    hw = (hwProp == kCFBooleanTrue);
                     CFRelease(hwProp);
-                } else {
-                    self.usingHardwareDecode = NO;
                 }
+                self.usingHardwareDecode = hw;
                 self.decodeSession = sess;
+                if (self.onDecodeModeChanged) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (self.onDecodeModeChanged) {
+                            self.onDecodeModeChanged(hw);
+                        }
+                    });
+                }
             }
         }
     }

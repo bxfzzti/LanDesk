@@ -25,6 +25,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) void (^onAudioPCM)(NSData *pcmData, uint32_t tsMs);
 @property (nonatomic, copy, nullable) void (^onClipboard)(uint8_t kind, NSData *content);
 @property (nonatomic, copy, nullable) void (^onLatencyMs)(double rttMs);
+@property (nonatomic, copy, nullable) void (^onControlJSON)(NSDictionary *obj);
 
 - (void)startBrowsing;
 - (void)stopBrowsing;

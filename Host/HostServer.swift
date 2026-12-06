@@ -4,6 +4,7 @@ import Security
 import CoreGraphics
 import ApplicationServices
 import IOKit.pwr_mgt
+import Carbon.HIToolbox
 
 final class HostServer {
     enum ApprovalDecision {
@@ -54,6 +55,9 @@ final class HostServer {
     private var selectedDisplayID: CGDirectDisplayID = 0
     private var pendingIssuedTrustToken: String? = nil
     private var sleepAssertionID: IOPMAssertionID = 0
+    private var lastWakeAtNs: UInt64 = 0
+    private var lastReportedScreenLocked: Bool? = nil
+    private var lastReportedSecureInput: Bool? = nil
     private var reconfigureGeneration: UInt64 = 0
     private var reconfigureTask: Task<Void, Never>?
 
@@ -187,9 +191,12 @@ final class HostServer {
             let mbps = (Double(self.sentBytes) * 8.0) / 1_000_000.0
             self.sentFrames = 0
             self.sentBytes = 0
-            if self.activeSession?.authenticated == true {
+            if let sess = self.activeSession, sess.authenticated {
                 self.status.activeFps = fps
                 self.status.activeMbps = (mbps * 10.0).rounded() / 10.0
+                if !self.selfTestMode {
+                    self.sendSessionState(sess: sess, force: false)
+                }
             } else {
                 self.status.activeFps = 0
                 self.status.activeMbps = 0
@@ -280,10 +287,56 @@ final class HostServer {
         sleepAssertionID = 0
     }
 
+    static func currentSessionLockState() -> (locked: Bool, secureInput: Bool) {
+        let dict = CGSessionCopyCurrentDictionary() as? [String: Any]
+        let locked = (dict?["CGSSessionScreenIsLocked"] as? Bool)
+            ?? ((dict?["CGSSessionScreenIsLocked"] as? Int ?? 0) != 0)
+        return (locked, IsSecureEventInputEnabled())
+    }
+
+    private func wakeDisplayIfNeeded(force: Bool = false) {
+        guard !selfTestMode else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        let elapsed = now >= lastWakeAtNs ? (now - lastWakeAtNs) : 3_000_000_000
+        guard force || (elapsed >= 3_000_000_000 && CGDisplayIsAsleep(CGMainDisplayID()) != 0) else {
+            return
+        }
+        lastWakeAtNs = now
+        var aid: IOPMAssertionID = 0
+        let reason = "LanDesk remote user activity" as CFString
+        if IOPMAssertionDeclareUserActivity(reason, kIOPMUserActiveLocal, &aid) == kIOReturnSuccess, aid != 0 {
+            IOPMAssertionRelease(aid)
+        }
+    }
+
+    private func sendSessionState(sess: ClientSession, force: Bool = false) {
+        guard !selfTestMode, sess.authenticated else { return }
+        let st = Self.currentSessionLockState()
+        let justUnlocked = (lastReportedScreenLocked == true && !st.locked)
+        if force || lastReportedScreenLocked != st.locked || lastReportedSecureInput != st.secureInput {
+            lastReportedScreenLocked = st.locked
+            lastReportedSecureInput = st.secureInput
+            let msg: [String: Any] = [
+                "event": "sessionState",
+                "screenLocked": st.locked,
+                "secureInput": st.secureInput
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: msg) {
+                sess.send(type: UInt8(LDMsgControl.rawValue), flags: 0, payload: data, tsMs: 0, isVideoDelta: false)
+            }
+        }
+        if justUnlocked {
+            reconfigureMedia()
+            encoder.forceKeyframe()
+        }
+    }
+
     private func cleanupSession() {
         reconfigureTask?.cancel()
         reconfigureTask = nil
         activeSession = nil
+        lastReportedScreenLocked = nil
+        lastReportedSecureInput = nil
         status.clientName = nil
         status.activeFps = 0
         status.activeMbps = 0
@@ -317,6 +370,7 @@ final class HostServer {
         case LDMsgMouseEvent:
             guard sess.authenticated, !selfTestMode else { return }
             capture.noteUserInput()
+            wakeDisplayIfNeeded(force: false)
             payload.withUnsafeBytes { raw in
                 guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
                 var ev = LDMousePayload()
@@ -327,6 +381,7 @@ final class HostServer {
         case LDMsgKeyEvent:
             guard sess.authenticated, !selfTestMode else { return }
             capture.noteUserInput()
+            wakeDisplayIfNeeded(force: false)
             payload.withUnsafeBytes { raw in
                 guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
                 var ev = LDKeyPayload()
@@ -514,6 +569,7 @@ final class HostServer {
         }
 
         acquireSleepAssertion()
+        wakeDisplayIfNeeded(force: true)
         reconfigureGeneration &+= 1
         let gen = reconfigureGeneration
         reconfigureTask?.cancel()
@@ -610,6 +666,11 @@ final class HostServer {
         activeDisplayId: UInt32 = 0,
         trustToken: String? = nil
     ) {
+        let lockSt = selfTestMode ? (locked: false, secureInput: false) : Self.currentSessionLockState()
+        if !selfTestMode {
+            lastReportedScreenLocked = lockSt.locked
+            lastReportedSecureInput = lockSt.secureInput
+        }
         var obj: [String: Any] = [
             "ok": ok,
             "hostName": cachedHostName,
@@ -621,6 +682,8 @@ final class HostServer {
             "virtualDisplayActive": status.virtualDisplayActive,
             "showRemoteCursor": config.showRemoteCursor,
             "accessibilityGranted": AXIsProcessTrusted(),
+            "screenLocked": lockSt.locked,
+            "secureInput": lockSt.secureInput,
             "fps": config.fps,
             "bitrateMbps": config.bitrateMbps,
             "tlsEncrypted": true

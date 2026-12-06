@@ -576,6 +576,16 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
                 });
             }
             break;
+        case LDMsgControl:
+            if (payload.length > 0 && self.onControlJSON) {
+                NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:payload options:0 error:nil];
+                if ([obj isKindOfClass:NSDictionary.class]) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        self.onControlJSON(obj);
+                    });
+                }
+            }
+            break;
         case LDMsgPong:
             if (payload.length >= 8 && self.onLatencyMs) {
                 uint64_t sentNs = ld_get_u64((const uint8_t *)payload.bytes);
