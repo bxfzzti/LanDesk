@@ -684,9 +684,11 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
         [self updateTelemetryText];
         self.heartbeatTicks += 1;
         if (self.heartbeatTicks % 10 == 0) {
-            LDLogInfo(@"heartbeat fps=%d mbps=%.1f rtt=%.1fms hw=%d tx=%s locked=%d",
+            LDLogInfo(@"heartbeat fps=%d mbps=%.1f rtt=%.1fms hw=%d tx=%s fec=%llu drop=%llu locked=%d",
                       fps, mbps, self.currentRttMs, self.videoView.usingHardwareDecode,
-                      self.network.usingUDPTransport ? "udp" : "tcp", self.remoteScreenLocked);
+                      self.network.usingUDPTransport ? "udp" : "tcp",
+                      self.network.udpFecRecovered, self.network.udpDroppedFrames,
+                      self.remoteScreenLocked);
         }
     };
     self.videoView.onMouseNearTop = ^(BOOL nearTop) {

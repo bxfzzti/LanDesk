@@ -253,9 +253,14 @@ private func runHostComponentSelfTests(h264OutPath: String) -> Int32 {
     assertHost(injector.currentModifiers.contains(.maskCommand), "LDKeyFlagsChanged must set command modifier again")
     injector.resetState()
     assertHost(injector.currentModifiers.isEmpty, "resetState must clear all modifiers")
+    // Verify trackpad scroll injection (zero-delta phase-only MayBegin/Ended + pixel scroll) leaves modifiers clean
+    injector.handleMouse(LDMousePayload(subtype: UInt8(LDMouseScroll.rawValue), clickCount: 0, buttonNumber: 0, scrollFlags: (128 | (1 << 16)), normX: 0.5, normY: 0.5, deltaX: 0, deltaY: 0))
+    injector.handleMouse(LDMousePayload(subtype: UInt8(LDMouseScroll.rawValue), clickCount: 0, buttonNumber: 0, scrollFlags: (2 | (1 << 16)), normX: 0.5, normY: 0.5, deltaX: 0, deltaY: -18.5))
+    injector.handleMouse(LDMousePayload(subtype: UInt8(LDMouseScroll.rawValue), clickCount: 0, buttonNumber: 0, scrollFlags: (4 | (1 << 16)), normX: 0.5, normY: 0.5, deltaX: 0, deltaY: 0))
+    assertHost(injector.currentModifiers.isEmpty, "trackpad scroll sequence must not stick modifiers")
     let combined = CGEventSource.flagsState(.combinedSessionState)
     assertHost(!combined.contains(.maskCommand) && !combined.contains(.maskShift), "combinedSessionState must have no stuck Cmd/Shift after resetState")
-    print("PASS: Host InputInjector modifier state non-stick verified")
+    print("PASS: Host InputInjector modifier state & trackpad scroll non-stick verified")
 
     // 3. Real LanShareServer HTTP endpoints (/ , /update.sh , /LanDeskClient.zip)
     let share = LanShareServer()

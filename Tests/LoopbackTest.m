@@ -220,6 +220,42 @@ static void testVideoViewInputAndDecode(NSString * _Nullable h264BlobPath) {
                    "mouseDown(modifierFlags=0) must clear stuck Command");
     }
 
+    // 3c. Stuck Command modifier must also be cleared automatically before scrollWheel when modifierFlags == 0
+    {
+        CGEventRef cgFlagDown = CGEventCreateKeyboardEvent(NULL, 55, true);
+        CGEventSetType(cgFlagDown, kCGEventFlagsChanged);
+        CGEventSetFlags(cgFlagDown, kCGEventFlagMaskCommand);
+        NSEvent *fcDown = [NSEvent eventWithCGEvent:cgFlagDown];
+        CFRelease(cgFlagDown);
+        [view flagsChanged:fcDown];
+        assertTrue((lastKey.modifiers & NSEventModifierFlagCommand) != 0, "flagsChanged sets Command before scroll");
+
+        NSMutableArray<NSNumber *> *order = [NSMutableArray array];
+        void (^origKey)(LDKeyPayload) = view.onKeyPayload;
+        void (^origMouse)(LDMousePayload) = view.onMousePayload;
+        view.onKeyPayload = ^(LDKeyPayload k) {
+            [order addObject:@1];
+            origKey(k);
+        };
+        view.onMousePayload = ^(LDMousePayload p) {
+            [order addObject:@2];
+            origMouse(p);
+        };
+        CGEventRef cgSc = CGEventCreateScrollWheelEvent2(NULL, kCGScrollEventUnitPixel, 2, -20, 0, 0);
+        CGEventSetFlags(cgSc, 0);
+        CGEventSetIntegerValueField(cgSc, kCGScrollWheelEventIsContinuous, 1);
+        CGEventSetIntegerValueField(cgSc, kCGScrollWheelEventScrollPhase, kCGScrollPhaseChanged);
+        NSEvent *cleanScroll = [NSEvent eventWithCGEvent:cgSc];
+        CFRelease(cgSc);
+        [view scrollWheel:cleanScroll];
+        view.onKeyPayload = origKey;
+        view.onMousePayload = origMouse;
+        assertTrue(order.count == 2 && order[0].intValue == 1 && order[1].intValue == 2,
+                   "modifier resync must emit LDKeyFlagsChanged before LDMouseScroll");
+        assertTrue(lastKey.subtype == LDKeyFlagsChanged && lastKey.modifiers == 0,
+                   "scrollWheel(modifierFlags=0) must clear stuck Command");
+    }
+
     // 4. Real Hardware VTDecompressionSession -> BGRA IOSurface decode check
     if (h264BlobPath.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:h264BlobPath]) {
         NSData *blob = [NSData dataWithContentsOfFile:h264BlobPath];

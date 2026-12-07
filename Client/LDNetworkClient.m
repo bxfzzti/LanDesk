@@ -48,6 +48,8 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 @property (nonatomic, assign) NSTimeInterval lastDropKeyframeReqAt;
 @property (nonatomic, assign) NSTimeInterval lastUdpKeyframeReqAt;
 @property (nonatomic, assign) uint32_t udpSessionId;
+@property (nonatomic, assign) uint32_t expectedUdpSessionId;
+@property (nonatomic, assign) uint16_t expectedUdpPort;
 @property (nonatomic, strong, nullable) NSData *udpKey;
 @property (nonatomic, strong) LDUDPAssembler *udpAssembler;
 @property (nonatomic, assign) int udpProbeAttempts;
@@ -58,6 +60,14 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 
 - (BOOL)usingUDPTransport {
     return atomic_load(&_usingUDPAtomic);
+}
+
+- (uint64_t)udpFecRecovered {
+    return self.udpAssembler.fecRecoveredPackets;
+}
+
+- (uint64_t)udpDroppedFrames {
+    return self.udpAssembler.droppedFrames;
 }
 
 - (void)updateUsingUDP:(BOOL)usingUDP notify:(BOOL)notify {
@@ -295,6 +305,8 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 
 - (void)startConnection:(nw_connection_t)conn {
     [self stopUDPTransportNotify:NO];
+    self.expectedUdpSessionId = 0;
+    self.expectedUdpPort = 0;
     self.connection = conn;
     [self.recvBuffer setLength:0];
     self.recvOffset = 0;
@@ -362,6 +374,8 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
         nw_connection_cancel(c);
     }
     [self stopUDPTransportNotify:NO];
+    self.expectedUdpSessionId = 0;
+    self.expectedUdpPort = 0;
     BOOL wasActive = self.isConnected || self.isAuthenticated;
     self.isConnected = NO;
     self.isAuthenticated = NO;
@@ -591,7 +605,13 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
                 NSData *udpKeyData = udpKeyB64 ? [[NSData alloc] initWithBase64EncodedString:udpKeyB64 options:0] : nil;
                 NSString *remoteHost = [self currentTCPRemoteHostString];
                 if (remoteHost.length > 0 && udpPort > 0 && udpSid != 0 && udpKeyData.length == LD_UDP_KEY_SIZE) {
-                    [self startUDPTransportToHost:remoteHost port:(uint16_t)udpPort sessionId:udpSid key:udpKeyData];
+                    if (self.usingUDPTransport && self.expectedUdpSessionId == udpSid && self.expectedUdpPort == (uint16_t)udpPort) {
+                        LDLogInfo(@"Reusing active UDP transport (sid=%u port=%d)", udpSid, udpPort);
+                    } else {
+                        self.expectedUdpSessionId = udpSid;
+                        self.expectedUdpPort = (uint16_t)udpPort;
+                        [self startUDPTransportToHost:remoteHost port:(uint16_t)udpPort sessionId:udpSid key:udpKeyData];
+                    }
                 } else {
                     LDLogInfo(@"UDP info unavailable (host=%@ port=%d sid=%u keyLen=%lu); using TCP",
                               remoteHost ?: @"nil", udpPort, udpSid, (unsigned long)udpKeyData.length);

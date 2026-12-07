@@ -85,7 +85,10 @@ final class InputInjector {
     private func mapPoint(normX: Float, normY: Float) -> CGPoint {
         let clampedX = CGFloat(max(0.0, min(1.0, normX)))
         let clampedY = CGFloat(max(0.0, min(1.0, normY)))
-        let bounds = CGDisplayBounds(activeDisplayID)
+        var bounds = CGDisplayBounds(activeDisplayID)
+        if bounds.size.width < 100 || bounds.size.height < 100 {
+            bounds = CGDisplayBounds(CGMainDisplayID())
+        }
         let x = bounds.origin.x + clampedX * max(1.0, bounds.size.width - 1.0)
         let y = bounds.origin.y + clampedY * max(1.0, bounds.size.height - 1.0)
         return CGPoint(x: x, y: y)
@@ -115,10 +118,14 @@ final class InputInjector {
         switch subtype {
         case LDMouseScroll:
             syncCursorIfNeeded(pt)
-            let flags = payload.scrollFlags
-            let scrollPhase = Int64(flags & 0xFF)
-            let momentumPhase = Int64((flags >> 8) & 0xFF)
-            let isPrecise = ((flags >> 16) & 0x1) != 0
+            if currentModifiers.isEmpty {
+                let sysFlags = CGEventSource.flagsState(.combinedSessionState)
+                let stickyMask: CGEventFlags = [.maskCommand, .maskShift, .maskAlternate, .maskControl]
+                if !sysFlags.intersection(stickyMask).isEmpty {
+                    clearStuckSystemModifiers(sysFlags)
+                }
+            }
+            let isPrecise = ((payload.scrollFlags >> 16) & 0x1) != 0
 
             var dy = Int32(payload.deltaY.rounded())
             var dx = Int32(payload.deltaX.rounded())
@@ -129,30 +136,23 @@ final class InputInjector {
                 dx = payload.deltaX > 0 ? 1 : -1
             }
 
-            let hasPhase = (scrollPhase != 0 || momentumPhase != 0)
-            if dy != 0 || dx != 0 || hasPhase {
-                if let ev = CGEvent(
-                    scrollWheelEvent2Source: eventSource,
-                    units: isPrecise ? .pixel : .line,
-                    wheelCount: 2,
-                    wheel1: dy,
-                    wheel2: dx,
-                    wheel3: 0
-                ) {
-                    ev.location = pt
-                    ev.flags = currentModifiers
-                    if isPrecise {
-                        ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
-                        ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64(dy))
-                        ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: Int64(dx))
-                        ev.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: Double(payload.deltaY))
-                        ev.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: Double(payload.deltaX))
-                        ev.setIntegerValueField(.scrollWheelEventScrollPhase, value: scrollPhase)
-                        ev.setIntegerValueField(.scrollWheelEventMomentumPhase, value: momentumPhase)
-                    }
-                    if !dryRun {
-                        ev.post(tap: .cghidEventTap)
-                    }
+            // Never inject zero-delta phase-only packets or synthetic gesture phases without HID gesture IDs;
+            // CoreGraphics CGEvent(scrollWheelEvent2Source:units:.pixel) handles smooth scrolling cleanly.
+            guard dy != 0 || dx != 0 else { break }
+            if let ev = CGEvent(
+                scrollWheelEvent2Source: eventSource,
+                units: isPrecise ? .pixel : .line,
+                wheelCount: 2,
+                wheel1: dy,
+                wheel2: dx,
+                wheel3: 0
+            ) {
+                ev.location = pt
+                ev.flags = currentModifiers
+                ev.setIntegerValueField(.scrollWheelEventScrollPhase, value: 0)
+                ev.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 0)
+                if !dryRun {
+                    ev.post(tap: .cghidEventTap)
                 }
             }
         case LDMouseMove:

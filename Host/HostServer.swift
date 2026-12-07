@@ -93,6 +93,7 @@ final class HostServer: @unchecked Sendable {
     // Telemetry counters
     private var sentFrames = 0
     private var sentBytes = 0
+    private var recvInputEvents = 0
     private var statsTimer: DispatchSourceTimer?
 
     init(selfTestMode: Bool = false, overridePort: UInt16? = nil, overridePin: String? = nil) {
@@ -290,8 +291,10 @@ final class HostServer: @unchecked Sendable {
             guard let self = self else { return }
             let fps = self.sentFrames
             let mbps = (Double(self.sentBytes) * 8.0) / 1_000_000.0
+            let inEv = self.recvInputEvents
             self.sentFrames = 0
             self.sentBytes = 0
+            self.recvInputEvents = 0
             if let sess = self.activeSession, sess.authenticated {
                 self.status.activeFps = fps
                 self.status.activeMbps = (mbps * 10.0).rounded() / 10.0
@@ -301,7 +304,7 @@ final class HostServer: @unchecked Sendable {
                     self.heartbeatTicks &+= 1
                     if self.heartbeatTicks % 10 == 0 {
                         let transport = self.isUdpTransportActive() ? "udp" : "tcp"
-                        HostLog.info("heartbeat fps=\(fps) mbps=\(self.status.activeMbps) transport=\(transport) vd=\(self.status.virtualDisplayActive) locked=\(self.lastReportedScreenLocked ?? false) secureInput=\(self.cachedSecureInput)")
+                        HostLog.info("heartbeat fps=\(fps) mbps=\(self.status.activeMbps) inEv=\(inEv) transport=\(transport) vd=\(self.status.virtualDisplayActive) locked=\(self.lastReportedScreenLocked ?? false) secureInput=\(self.cachedSecureInput)")
                     }
                 }
             } else {
@@ -645,16 +648,25 @@ final class HostServer: @unchecked Sendable {
             }
         }
 
-        udpConn.batch {
-            for pkt in packets {
-                udpConn.send(content: pkt, completion: .contentProcessed { [weak self, weak udpConn] err in
-                    if let err = err {
-                        HostLog.error("UDP send error: \(err.localizedDescription)")
-                        self?.udpQueue.async {
-                            udpConn?.cancel()
+        let batchSize = 16
+        var idx = 0
+        while idx < packets.count {
+            let end = min(idx + batchSize, packets.count)
+            udpConn.batch {
+                for p in packets[idx..<end] {
+                    udpConn.send(content: p, completion: .contentProcessed { [weak self, weak udpConn] err in
+                        if let err = err {
+                            HostLog.error("UDP send error: \(err.localizedDescription)")
+                            self?.udpQueue.async {
+                                udpConn?.cancel()
+                            }
                         }
-                    }
-                })
+                    })
+                }
+            }
+            idx = end
+            if idx < packets.count {
+                usleep(300)
             }
         }
         return true
@@ -811,6 +823,7 @@ final class HostServer: @unchecked Sendable {
             sess.send(type: UInt8(LDMsgPong.rawValue), flags: 0, payload: payload, tsMs: header.timestampMs, isVideoDelta: false)
         case LDMsgMouseEvent:
             guard sess.authenticated, !selfTestMode else { return }
+            recvInputEvents += 1
             capture.noteUserInput()
             payload.withUnsafeBytes { raw in
                 guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
@@ -824,6 +837,7 @@ final class HostServer: @unchecked Sendable {
             }
         case LDMsgKeyEvent:
             guard sess.authenticated, !selfTestMode else { return }
+            recvInputEvents += 1
             capture.noteUserInput()
             payload.withUnsafeBytes { raw in
                 guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }

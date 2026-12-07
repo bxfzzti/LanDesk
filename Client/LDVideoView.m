@@ -557,7 +557,7 @@ static uint32_t ld_map_momentum_phase(NSEventPhase phase) {
     NSRect vr = [self fittedVideoRect];
     if (vr.size.width <= 0 || vr.size.height <= 0) return;
 
-    if (subtype == LDMouseLeftDown || subtype == LDMouseRightDown || subtype == LDMouseOtherDown) {
+    if (subtype == LDMouseLeftDown || subtype == LDMouseRightDown || subtype == LDMouseOtherDown || subtype == LDMouseScroll) {
         uint64_t liveMods = [self maskedModifiers:event.modifierFlags];
         if (liveMods != self.lastSentModifiers && self.onKeyPayload) {
             self.lastSentModifiers = liveMods;
