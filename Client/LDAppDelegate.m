@@ -314,6 +314,13 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
         }
     };
 
+    self.network.onTransportModeChanged = ^(BOOL usingUDP) {
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+        LDLogInfo(@"Transport mode changed: %@", usingUDP ? @"UDP" : @"TCP");
+        [self updateTelemetryText];
+    };
+
     self.clipboardSync.onLocalChange = ^(uint8_t kind, NSData *content) {
         [weakSelf.network sendClipboardKind:kind content:content];
     };
@@ -677,8 +684,9 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
         [self updateTelemetryText];
         self.heartbeatTicks += 1;
         if (self.heartbeatTicks % 10 == 0) {
-            LDLogInfo(@"heartbeat fps=%d mbps=%.1f rtt=%.1fms hw=%d locked=%d",
-                      fps, mbps, self.currentRttMs, self.videoView.usingHardwareDecode, self.remoteScreenLocked);
+            LDLogInfo(@"heartbeat fps=%d mbps=%.1f rtt=%.1fms hw=%d tx=%s locked=%d",
+                      fps, mbps, self.currentRttMs, self.videoView.usingHardwareDecode,
+                      self.network.usingUDPTransport ? "udp" : "tcp", self.remoteScreenLocked);
         }
     };
     self.videoView.onMouseNearTop = ^(BOOL nearTop) {
@@ -952,17 +960,19 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
 - (void)updateTelemetryText {
     if (self.hudBar.hidden) return;
     NSString *decTag = self.videoView.usingHardwareDecode ? @"HW" : @"SW";
+    NSString *txTag = self.network.usingUDPTransport ? @"UDP" : @"TCP";
     NSString *host = self.remoteHostName ?: @"远程 Mac";
     if ([host hasSuffix:@".local"] && host.length > 6) {
         host = [host substringToIndex:(host.length - 6)];
     }
     NSString *lockSuffix = self.remoteScreenLocked ? @" | 🔒已锁屏" : (self.remoteSecureInput ? @" | 🔐安全输入" : @"");
-    self.hudTelemetry.stringValue = [NSString stringWithFormat:@"🔒 %@ | %.0f ms | %d fps | %.1f Mbps | %@%@",
+    self.hudTelemetry.stringValue = [NSString stringWithFormat:@"🔒 %@ | %.0f ms | %d fps | %.1f Mbps | %@ · %@%@",
                                      host,
                                      self.currentRttMs,
                                      self.currentFps,
                                      self.currentMbps,
                                      decTag,
+                                     txTag,
                                      lockSuffix];
 }
 

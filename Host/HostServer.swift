@@ -25,7 +25,17 @@ final class HostServer: @unchecked Sendable {
 
     private let config = HostConfig.shared
     private let networkQueue = DispatchQueue(label: "com.landesk.server.net")
+    private let udpQueue = DispatchQueue(label: "com.landesk.server.udp", qos: .userInitiated)
     private var listener: NWListener?
+    private var udpListener: NWListener?
+    private var actualUdpPort: UInt16 = 0
+    private var udpSessionId: UInt32 = 0
+    private var udpKey: Data = Data()
+    private var activeUdpConn: NWConnection?
+    private var udpTransportActive: Bool = false
+    private var udpFrameSeq: UInt32 = 0
+    private var lastVideoConfigData: Data?
+    private let udpStateLock = NSLock()
     private var pendingSessions: [ObjectIdentifier: ClientSession] = [:]
     private var activeSession: ClientSession?
 
@@ -111,14 +121,55 @@ final class HostServer: @unchecked Sendable {
         }
     }
 
+    private func isUdpTransportActive() -> Bool {
+        udpStateLock.lock()
+        let v = udpTransportActive && activeUdpConn != nil && udpSessionId != 0
+        udpStateLock.unlock()
+        return v
+    }
+
+    private func resetUdpSession() {
+        udpStateLock.lock()
+        let oldConn = activeUdpConn
+        activeUdpConn = nil
+        udpTransportActive = false
+        udpSessionId = 0
+        udpKey = Data()
+        udpFrameSeq = 0
+        lastVideoConfigData = nil
+        udpStateLock.unlock()
+        oldConn?.cancel()
+    }
+
+    private func sendTransportModeControl(sess: ClientSession, mode: String) {
+        let msg: [String: Any] = ["event": "transportMode", "mode": mode]
+        if let data = try? JSONSerialization.data(withJSONObject: msg) {
+            sess.send(type: UInt8(LDMsgControl.rawValue), flags: 0, payload: data, tsMs: 0, isVideoDelta: false)
+        }
+    }
+
     private func setupCallbacks() {
         encoder.onConfig = { [weak self] cfgData in
-            self?.activeSession?.send(type: UInt8(LDMsgVideoConfig.rawValue), flags: 0, payload: cfgData, tsMs: 0, isVideoDelta: false)
+            guard let self = self else { return }
+            self.udpStateLock.lock()
+            self.lastVideoConfigData = cfgData
+            self.udpStateLock.unlock()
+            self.activeSession?.send(type: UInt8(LDMsgVideoConfig.rawValue), flags: 0, payload: cfgData, tsMs: 0, isVideoDelta: false)
         }
         encoder.onFrame = { [weak self] frameData, isKey, tsMs in
             guard let self = self, let sess = self.activeSession, sess.authenticated else { return }
             self.sentFrames += 1
             self.sentBytes += frameData.count
+            let maxUdpFrame = Int(LD_UDP_MAX_CHUNKS) * Int(LD_UDP_MAX_CHUNK)
+            if self.isUdpTransportActive() && frameData.count <= maxUdpFrame {
+                self.udpQueue.async { [weak self] in
+                    guard let self = self else { return }
+                    if !self.sendVideoFrameOverUDP(frameData: frameData, isKey: isKey, tsMs: tsMs) {
+                        sess.send(type: UInt8(LDMsgVideoFrame.rawValue), flags: isKey ? 1 : 0, payload: frameData, tsMs: tsMs, isVideoDelta: !isKey)
+                    }
+                }
+                return
+            }
             sess.send(type: UInt8(LDMsgVideoFrame.rawValue), flags: isKey ? 1 : 0, payload: frameData, tsMs: tsMs, isVideoDelta: !isKey)
         }
         capture.onVideoFrame = { [weak self] pb, pts, tsMs in
@@ -200,9 +251,12 @@ final class HostServer: @unchecked Sendable {
                 self.status.listening = true
                 self.status.actualPort = actual
                 HostLog.info("HostServer listening on port \(actual)")
-                if self.selfTestMode {
-                    print("LANDESK_SELFTEST_PORT=\(actual)")
-                    fflush(stdout)
+                self.startUdpListener(preferredPort: self.selfTestMode ? 0 : actual) { [weak self] in
+                    guard let self = self else { return }
+                    if self.selfTestMode {
+                        print("LANDESK_SELFTEST_PORT=\(actual)")
+                        fflush(stdout)
+                    }
                 }
             case .failed(let err):
                 HostLog.error("LanDesk listener failed: \(err.localizedDescription)")
@@ -242,7 +296,8 @@ final class HostServer: @unchecked Sendable {
                     self.sendSessionState(sess: sess, force: false)
                     self.heartbeatTicks &+= 1
                     if self.heartbeatTicks % 10 == 0 {
-                        HostLog.info("heartbeat fps=\(fps) mbps=\(self.status.activeMbps) vd=\(self.status.virtualDisplayActive) locked=\(self.lastReportedScreenLocked ?? false) secureInput=\(self.cachedSecureInput)")
+                        let transport = self.isUdpTransportActive() ? "udp" : "tcp"
+                        HostLog.info("heartbeat fps=\(fps) mbps=\(self.status.activeMbps) transport=\(transport) vd=\(self.status.virtualDisplayActive) locked=\(self.lastReportedScreenLocked ?? false) secureInput=\(self.cachedSecureInput)")
                     }
                 }
             } else {
@@ -260,6 +315,10 @@ final class HostServer: @unchecked Sendable {
         clipboard.stop()
         listener?.cancel()
         listener = nil
+        udpListener?.cancel()
+        udpListener = nil
+        actualUdpPort = 0
+        resetUdpSession()
         let pending = Array(pendingSessions.values)
         pendingSessions.removeAll()
         for p in pending {
@@ -300,6 +359,301 @@ final class HostServer: @unchecked Sendable {
     func setClipboardEnabled(_ enabled: Bool) {
         config.clipboardEnabled = enabled
         clipboard.enabled = enabled
+    }
+
+    private func startUdpListener(preferredPort: UInt16, onReady: (@Sendable () -> Void)? = nil) {
+        udpListener?.cancel()
+        udpListener = nil
+
+        let udpParams = NWParameters.udp
+        udpParams.allowLocalEndpointReuse = true
+
+        var createdListener: NWListener?
+        if preferredPort != 0, let p = NWEndpoint.Port(rawValue: preferredPort) {
+            createdListener = try? NWListener(using: udpParams, on: p)
+        }
+        if createdListener == nil {
+            createdListener = try? NWListener(using: udpParams, on: .any)
+        }
+        guard let ul = createdListener else {
+            HostLog.error("Failed to create UDP media listener")
+            onReady?()
+            return
+        }
+
+        var didFireReady = false
+        let fireReadyOnce = {
+            if !didFireReady {
+                didFireReady = true
+                onReady?()
+            }
+        }
+
+        ul.stateUpdateHandler = { [weak self] state in
+            guard let self = self else { return }
+            switch state {
+            case .ready:
+                let uPort = ul.port?.rawValue ?? preferredPort
+                self.udpStateLock.lock()
+                self.actualUdpPort = uPort
+                self.udpStateLock.unlock()
+                HostLog.info("UDP media listener ready on port \(uPort)")
+                fireReadyOnce()
+            case .failed(let err):
+                HostLog.error("UDP media listener failed: \(err.localizedDescription)")
+                self.udpStateLock.lock()
+                self.actualUdpPort = 0
+                self.udpStateLock.unlock()
+                fireReadyOnce()
+            default:
+                break
+            }
+        }
+        ul.newConnectionHandler = { [weak self] conn in
+            self?.acceptUdpConnection(conn)
+        }
+        ul.start(queue: udpQueue)
+        self.udpListener = ul
+    }
+
+    private func acceptUdpConnection(_ conn: NWConnection) {
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self = self, let conn = conn else { return }
+            switch state {
+            case .failed, .cancelled:
+                self.udpStateLock.lock()
+                let wasCurrent = (self.activeUdpConn === conn)
+                if wasCurrent {
+                    self.activeUdpConn = nil
+                    self.udpTransportActive = false
+                }
+                self.udpStateLock.unlock()
+                if wasCurrent {
+                    HostLog.info("UDP connection closed; falling back to TCP")
+                    self.networkQueue.async { [weak self] in
+                        guard let self = self, let sess = self.activeSession, sess.authenticated else { return }
+                        self.sendTransportModeControl(sess: sess, mode: "tcp")
+                        if !self.selfTestMode {
+                            self.capture.requestImmediateFrame()
+                            self.encoder.forceKeyframe(reencodeLastFrame: true)
+                        }
+                    }
+                }
+            default:
+                break
+            }
+        }
+        conn.start(queue: udpQueue)
+        udpReceiveLoop(conn)
+    }
+
+    private func udpReceiveLoop(_ conn: NWConnection) {
+        conn.receiveMessage { [weak self] data, _, _, error in
+            guard let self = self else { return }
+            if error != nil {
+                conn.cancel()
+                return
+            }
+            if let data = data, data.count >= Int(LD_UDP_HEADER_SIZE + LD_UDP_TAG_SIZE) {
+                self.handleUdpDatagram(data, on: conn)
+            }
+            self.udpReceiveLoop(conn)
+        }
+    }
+
+    private func sealUdpPacket(key: Data, header: inout LDUdpHeader, payload: UnsafePointer<UInt8>?) -> Data? {
+        guard key.count == Int(LD_UDP_KEY_SIZE) else { return nil }
+        let totalCap = Int(LD_UDP_HEADER_SIZE) + Int(header.payloadLen) + Int(LD_UDP_TAG_SIZE)
+        var out = Data(count: totalCap)
+        var outLen = 0
+        let ok = out.withUnsafeMutableBytes { outRaw -> Bool in
+            guard let outPtr = outRaw.bindMemory(to: UInt8.self).baseAddress else { return false }
+            return key.withUnsafeBytes { keyRaw -> Bool in
+                guard let keyPtr = keyRaw.bindMemory(to: UInt8.self).baseAddress else { return false }
+                return ld_udp_seal_packet(keyPtr, &header, payload, outPtr, totalCap, &outLen)
+            }
+        }
+        guard ok, outLen == totalCap else { return nil }
+        return out
+    }
+
+    private func handleUdpDatagram(_ data: Data, on conn: NWConnection) {
+        udpStateLock.lock()
+        let sid = udpSessionId
+        let key = udpKey
+        udpStateLock.unlock()
+        guard sid != 0, key.count == Int(LD_UDP_KEY_SIZE) else { return }
+
+        var hdr = LDUdpHeader()
+        var plain = [UInt8](repeating: 0, count: Int(LD_UDP_MAX_CHUNK))
+        let opened = data.withUnsafeBytes { inRaw -> Bool in
+            guard let inPtr = inRaw.bindMemory(to: UInt8.self).baseAddress else { return false }
+            return key.withUnsafeBytes { keyRaw -> Bool in
+                guard let keyPtr = keyRaw.bindMemory(to: UInt8.self).baseAddress else { return false }
+                return ld_udp_open_packet(keyPtr, inPtr, data.count, &hdr, &plain, plain.count)
+            }
+        }
+        guard opened, hdr.sessionId == sid, hdr.type == UInt8(LDUdpHello.rawValue) else { return }
+
+        var ackHdr = LDUdpHeader()
+        ackHdr.type = UInt8(LDUdpAck.rawValue)
+        ackHdr.flags = 0
+        ackHdr.sessionId = sid
+        ackHdr.frameId = hdr.frameId
+        ackHdr.shardIdx = 0
+        ackHdr.shardCount = 1
+        ackHdr.timestampMs = 0
+        ackHdr.payloadLen = 0
+        ackHdr.origLen = 0
+        if let ackPkt = sealUdpPacket(key: key, header: &ackHdr, payload: nil) {
+            conn.send(content: ackPkt, completion: .idempotent)
+        }
+
+        udpStateLock.lock()
+        let oldConn = activeUdpConn
+        let wasActive = udpTransportActive
+        activeUdpConn = conn
+        udpTransportActive = true
+        udpStateLock.unlock()
+
+        if oldConn !== conn, let prev = oldConn {
+            prev.cancel()
+        }
+        if !wasActive || oldConn !== conn {
+            HostLog.info("UDP video transport activated for session \(sid)")
+            networkQueue.async { [weak self] in
+                guard let self = self, let sess = self.activeSession, sess.authenticated else { return }
+                self.sendTransportModeControl(sess: sess, mode: "udp")
+                if !self.selfTestMode {
+                    self.capture.requestImmediateFrame()
+                    self.encoder.forceKeyframe(reencodeLastFrame: true)
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    private func sendVideoFrameOverUDP(frameData: Data, isKey: Bool, tsMs: UInt32) -> Bool {
+        let maxChunk = Int(LD_UDP_MAX_CHUNK)
+        let chunkCount = max(1, (frameData.count + maxChunk - 1) / maxChunk)
+        guard chunkCount <= Int(LD_UDP_MAX_CHUNKS) else { return false }
+
+        udpStateLock.lock()
+        let active = udpTransportActive
+        let conn = activeUdpConn
+        let sid = udpSessionId
+        let key = udpKey
+        let cfg = lastVideoConfigData
+        var frameId: UInt32 = 0
+        if active && conn != nil && sid != 0 && key.count == Int(LD_UDP_KEY_SIZE) {
+            udpFrameSeq &+= 1
+            if udpFrameSeq == 0 { udpFrameSeq = 1 }
+            frameId = udpFrameSeq
+        }
+        udpStateLock.unlock()
+
+        guard active, let udpConn = conn, frameId != 0, key.count == Int(LD_UDP_KEY_SIZE) else {
+            return false
+        }
+
+        var packets: [Data] = []
+        packets.reserveCapacity(chunkCount + (chunkCount + Int(LD_UDP_FEC_GROUP) - 1) / Int(LD_UDP_FEC_GROUP) + 1)
+
+        if isKey, let cfgData = cfg, cfgData.count > 0, cfgData.count <= maxChunk {
+            var cfgHdr = LDUdpHeader()
+            cfgHdr.type = UInt8(LDUdpVideoConfig.rawValue)
+            cfgHdr.flags = 1
+            cfgHdr.sessionId = sid
+            cfgHdr.frameId = frameId
+            cfgHdr.shardIdx = 0
+            cfgHdr.shardCount = 1
+            cfgHdr.timestampMs = tsMs
+            cfgHdr.payloadLen = UInt16(cfgData.count)
+            cfgHdr.origLen = UInt16(cfgData.count)
+            let pkt: Data? = cfgData.withUnsafeBytes { raw in
+                guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
+                return sealUdpPacket(key: key, header: &cfgHdr, payload: ptr)
+            }
+            if let pkt = pkt {
+                packets.append(pkt)
+            }
+        }
+
+        frameData.withUnsafeBytes { raw in
+            let base = raw.bindMemory(to: UInt8.self).baseAddress
+            for i in 0..<chunkCount {
+                let offset = i * maxChunk
+                let shardLen = min(maxChunk, frameData.count - offset)
+                var hdr = LDUdpHeader()
+                hdr.type = UInt8(LDUdpVideoChunk.rawValue)
+                hdr.flags = isKey ? 1 : 0
+                hdr.sessionId = sid
+                hdr.frameId = frameId
+                hdr.shardIdx = UInt16(i)
+                hdr.shardCount = UInt16(chunkCount)
+                hdr.timestampMs = tsMs
+                hdr.payloadLen = UInt16(shardLen)
+                hdr.origLen = UInt16(shardLen)
+                if let pkt = sealUdpPacket(key: key, header: &hdr, payload: shardLen > 0 ? base?.advanced(by: offset) : nil) {
+                    packets.append(pkt)
+                }
+            }
+
+            let groupSize = Int(LD_UDP_FEC_GROUP)
+            var gStart = 0
+            while gStart < chunkCount {
+                let gLen = min(groupSize, chunkCount - gStart)
+                var maxLen = 0
+                for j in 0..<gLen {
+                    let sOff = (gStart + j) * maxChunk
+                    let sLen = min(maxChunk, frameData.count - sOff)
+                    if sLen > maxLen { maxLen = sLen }
+                }
+                if maxLen > 0, let base = base {
+                    var parity = [UInt8](repeating: 0, count: maxLen)
+                    var xorLen: UInt16 = 0
+                    for j in 0..<gLen {
+                        let sOff = (gStart + j) * maxChunk
+                        let sLen = min(maxChunk, frameData.count - sOff)
+                        xorLen ^= UInt16(sLen)
+                        for b in 0..<sLen {
+                            parity[b] ^= base[sOff + b]
+                        }
+                    }
+                    var fecHdr = LDUdpHeader()
+                    fecHdr.type = UInt8(LDUdpVideoFec.rawValue)
+                    fecHdr.flags = isKey ? 1 : 0
+                    fecHdr.sessionId = sid
+                    fecHdr.frameId = frameId
+                    fecHdr.shardIdx = UInt16(gStart)
+                    fecHdr.shardCount = UInt16(gLen)
+                    fecHdr.timestampMs = tsMs
+                    fecHdr.payloadLen = UInt16(maxLen)
+                    fecHdr.origLen = xorLen
+                    let fecPkt = parity.withUnsafeBufferPointer { pRaw -> Data? in
+                        sealUdpPacket(key: key, header: &fecHdr, payload: pRaw.baseAddress)
+                    }
+                    if let fecPkt = fecPkt {
+                        packets.append(fecPkt)
+                    }
+                }
+                gStart += groupSize
+            }
+        }
+
+        udpConn.batch {
+            for pkt in packets {
+                udpConn.send(content: pkt, completion: .contentProcessed { [weak self, weak udpConn] err in
+                    if let err = err {
+                        HostLog.error("UDP send error: \(err.localizedDescription)")
+                        self?.udpQueue.async {
+                            udpConn?.cancel()
+                        }
+                    }
+                })
+            }
+        }
+        return true
     }
 
     private func acceptConnection(_ conn: NWConnection) {
@@ -429,6 +783,7 @@ final class HostServer: @unchecked Sendable {
         } else {
             pipelineTask = nil
         }
+        resetUdpSession()
     }
 
     private func disconnectActiveClient() {
@@ -639,6 +994,27 @@ final class HostServer: @unchecked Sendable {
         sess.authenticated = true
         status.clientName = clientName
 
+        resetUdpSession()
+        let udpCapable = (helloObj["udpCapable"] as? Bool) ?? false
+        udpStateLock.lock()
+        let uPort = actualUdpPort
+        if udpCapable && uPort > 0 {
+            var sid: UInt32 = 0
+            while sid == 0 {
+                _ = withUnsafeMutableBytes(of: &sid) { SecRandomCopyBytes(kSecRandomDefault, 4, $0.baseAddress!) }
+            }
+            var keyBytes = Data(count: Int(LD_UDP_KEY_SIZE))
+            let secStatus = keyBytes.withUnsafeMutableBytes { raw -> OSStatus in
+                guard let ptr = raw.baseAddress else { return errSecAllocate }
+                return SecRandomCopyBytes(kSecRandomDefault, Int(LD_UDP_KEY_SIZE), ptr)
+            }
+            if secStatus == errSecSuccess {
+                udpSessionId = sid
+                udpKey = keyBytes
+            }
+        }
+        udpStateLock.unlock()
+
         if selfTestMode {
             sendWelcome(
                 sess: sess,
@@ -818,6 +1194,18 @@ final class HostServer: @unchecked Sendable {
         if let trustToken = trustToken, !trustToken.isEmpty {
             obj["trustToken"] = trustToken
         }
+        if ok {
+            udpStateLock.lock()
+            let uPort = actualUdpPort
+            let sid = udpSessionId
+            let key = udpKey
+            udpStateLock.unlock()
+            if uPort > 0 && sid != 0 && key.count == Int(LD_UDP_KEY_SIZE) {
+                obj["udpPort"] = Int(uPort)
+                obj["udpSessionId"] = sid
+                obj["udpKey"] = key.base64EncodedString()
+            }
+        }
         if let error = error {
             obj["error"] = error
         }
@@ -874,6 +1262,33 @@ final class HostServer: @unchecked Sendable {
                 virtualDisplay.disable()
                 status.virtualDisplayActive = false
                 reconfigureMedia(reason: "selectDisplay:\(rawID.uint32Value)")
+            }
+        case "setVideoTransport":
+            if let mode = obj["mode"] as? String, mode == "tcp" {
+                udpStateLock.lock()
+                let connToClose = activeUdpConn
+                activeUdpConn = nil
+                udpTransportActive = false
+                udpStateLock.unlock()
+                connToClose?.cancel()
+                sendTransportModeControl(sess: sess, mode: "tcp")
+                if !selfTestMode {
+                    capture.requestImmediateFrame()
+                    encoder.forceKeyframe(reencodeLastFrame: true)
+                }
+            }
+        case "selftestSendUdpFrame":
+            if selfTestMode {
+                var testData = Data(count: 16384)
+                testData.withUnsafeMutableBytes { raw in
+                    guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                    for i in 0..<16384 {
+                        ptr[i] = UInt8(i & 0xFF)
+                    }
+                }
+                udpQueue.async { [weak self] in
+                    _ = self?.sendVideoFrameOverUDP(frameData: testData, isKey: true, tsMs: 777)
+                }
             }
         default:
             break

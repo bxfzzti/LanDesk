@@ -30,6 +30,7 @@ swift "$ROOT_DIR/scripts/gen-icons.swift" "$BUILD_DIR/icons"
 echo "=== 2. Building LanDeskClient.app (Universal x86_64 + arm64 · macOS 11.0+) ==="
 CLIENT_SRCS=(
   "$ROOT_DIR/Client/LDLogger.m"
+  "$ROOT_DIR/Client/LDUDPAssembler.m"
   "$ROOT_DIR/Client/LDNetworkClient.m"
   "$ROOT_DIR/Client/LDVideoView.m"
   "$ROOT_DIR/Client/LDAudioPlayer.m"

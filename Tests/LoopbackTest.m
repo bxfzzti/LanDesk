@@ -3,7 +3,9 @@
 #import <CommonCrypto/CommonDigest.h>
 #include <unistd.h>
 #import "../Shared/LanDeskProtocol.h"
+#import "../Shared/LanDeskUDP.h"
 #import "../Client/LDNetworkClient.h"
+#import "../Client/LDUDPAssembler.h"
 #import "../Client/LDVideoView.h"
 #import "../Client/LDAudioPlayer.h"
 
@@ -277,6 +279,146 @@ static void testAudioPlayerConcurrency(void) {
     printf("PASS: AudioPlayer concurrency & teardown safety verified\n");
 }
 
+static void testUDPCryptoAndFECRecovery(void) {
+    uint8_t key[LD_UDP_KEY_SIZE];
+    for (int i = 0; i < LD_UDP_KEY_SIZE; i++) {
+        key[i] = (uint8_t)(0xA5 ^ (i * 17));
+    }
+
+    // 1. AES-128-CTR + HMAC-SHA256-128 seal/open + tamper rejection
+    uint8_t sampleIn[64];
+    for (int i = 0; i < 64; i++) sampleIn[i] = (uint8_t)(i * 3 + 1);
+    LDUdpHeader txHdr;
+    memset(&txHdr, 0, sizeof(txHdr));
+    txHdr.type = LDUdpVideoChunk;
+    txHdr.flags = 1;
+    txHdr.sessionId = 0x11223344u;
+    txHdr.frameId = 42u;
+    txHdr.shardIdx = 2;
+    txHdr.shardCount = 9;
+    txHdr.timestampMs = 999u;
+    txHdr.payloadLen = 64;
+    txHdr.origLen = 64;
+
+    uint8_t pkt[LD_UDP_MAX_PACKET];
+    size_t pktLen = 0;
+    assertTrue(ld_udp_seal_packet(key, &txHdr, sampleIn, pkt, sizeof(pkt), &pktLen), "ld_udp_seal_packet succeeds");
+    assertTrue(pktLen == LD_UDP_HEADER_SIZE + 64 + LD_UDP_TAG_SIZE, "sealed packet length matches");
+
+    LDUdpHeader rxHdr;
+    uint8_t plain[LD_UDP_MAX_CHUNK];
+    assertTrue(ld_udp_open_packet(key, pkt, pktLen, &rxHdr, plain, sizeof(plain)), "ld_udp_open_packet succeeds");
+    assertTrue(memcmp(plain, sampleIn, 64) == 0, "decrypted UDP payload matches");
+    assertTrue(rxHdr.sessionId == txHdr.sessionId && rxHdr.frameId == txHdr.frameId, "decrypted header matches");
+
+    pkt[LD_UDP_HEADER_SIZE + 5] ^= 0x01;
+    assertTrue(!ld_udp_open_packet(key, pkt, pktLen, &rxHdr, plain, sizeof(plain)), "1-bit ciphertext tamper must fail HMAC");
+    pkt[LD_UDP_HEADER_SIZE + 5] ^= 0x01;
+    pkt[2] ^= 0x01;
+    assertTrue(!ld_udp_open_packet(key, pkt, pktLen, &rxHdr, plain, sizeof(plain)), "1-bit header tamper must fail HMAC");
+
+    // 2. XOR-FEC recovery of middle shard #3 AND shorter final shard #8 in a 10,000-byte IDR frame
+    const NSUInteger frameLen = 10000;
+    NSMutableData *origFrame = [NSMutableData dataWithLength:frameLen];
+    uint8_t *fb = (uint8_t *)origFrame.mutableBytes;
+    for (NSUInteger i = 0; i < frameLen; i++) {
+        fb[i] = (uint8_t)((i * 73 + 19) & 0xFF);
+    }
+
+    uint16_t chunkCount = (uint16_t)((frameLen + LD_UDP_MAX_CHUNK - 1) / LD_UDP_MAX_CHUNK); // 9 shards
+    assertTrue(chunkCount == 9, "10000B spans 9 UDP shards");
+
+    LDUDPAssembler *asmblr = [[LDUDPAssembler alloc] init];
+    BOOL outKey = NO;
+    uint32_t outTs = 0;
+    BOOL needKey = NO;
+    NSData *assembled = nil;
+
+    // Feed all shards EXCEPT #3 (middle of group 0) and #8 (shorter final shard in group 1)
+    for (uint16_t idx = 0; idx < chunkCount; idx++) {
+        if (idx == 3 || idx == 8) continue;
+        NSUInteger off = idx * LD_UDP_MAX_CHUNK;
+        uint16_t slen = (uint16_t)MIN((NSUInteger)LD_UDP_MAX_CHUNK, frameLen - off);
+        LDUdpHeader ch;
+        memset(&ch, 0, sizeof(ch));
+        ch.type = LDUdpVideoChunk;
+        ch.flags = 1;
+        ch.sessionId = 1;
+        ch.frameId = 1;
+        ch.shardIdx = idx;
+        ch.shardCount = chunkCount;
+        ch.timestampMs = 1234;
+        ch.payloadLen = slen;
+        ch.origLen = slen;
+        assembled = [asmblr ingestHeader:&ch payload:(fb + off) outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey];
+        assertTrue(assembled == nil && !needKey, "incomplete frame waits silently without keyframe request");
+    }
+
+    // Feed both XOR-FEC parity packets (group 0: [0..7], group 1: [8..8])
+    for (uint16_t gStart = 0; gStart < chunkCount; gStart += LD_UDP_FEC_GROUP) {
+        uint16_t gLen = (uint16_t)MIN((uint16_t)LD_UDP_FEC_GROUP, chunkCount - gStart);
+        uint16_t maxLen = 0;
+        for (uint16_t j = 0; j < gLen; j++) {
+            NSUInteger sOff = (gStart + j) * LD_UDP_MAX_CHUNK;
+            uint16_t sLen = (uint16_t)MIN((NSUInteger)LD_UDP_MAX_CHUNK, frameLen - sOff);
+            if (sLen > maxLen) maxLen = sLen;
+        }
+        uint8_t parity[LD_UDP_MAX_CHUNK];
+        memset(parity, 0, maxLen);
+        uint16_t xorLen = 0;
+        for (uint16_t j = 0; j < gLen; j++) {
+            NSUInteger sOff = (gStart + j) * LD_UDP_MAX_CHUNK;
+            uint16_t sLen = (uint16_t)MIN((NSUInteger)LD_UDP_MAX_CHUNK, frameLen - sOff);
+            xorLen ^= sLen;
+            for (uint16_t b = 0; b < sLen; b++) {
+                parity[b] ^= fb[sOff + b];
+            }
+        }
+        LDUdpHeader fh;
+        memset(&fh, 0, sizeof(fh));
+        fh.type = LDUdpVideoFec;
+        fh.flags = 1;
+        fh.sessionId = 1;
+        fh.frameId = 1;
+        fh.shardIdx = gStart;
+        fh.shardCount = gLen;
+        fh.timestampMs = 1234;
+        fh.payloadLen = maxLen;
+        fh.origLen = xorLen;
+        assembled = [asmblr ingestHeader:&fh payload:parity outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey];
+    }
+
+    assertTrue(assembled != nil && assembled.length == frameLen, "FEC must reassemble exact 10,000-byte frame");
+    assertTrue(memcmp(assembled.bytes, origFrame.bytes, frameLen) == 0, "FEC recovered bytes must match byte-for-byte");
+    assertTrue(outKey == YES && outTs == 1234 && !needKey, "metadata preserved cleanly");
+    assertTrue(asmblr.fecRecoveredPackets == 2, "exactly 2 missing shards recovered by XOR-FEC");
+
+    // 3. Unrecoverable gap on next P-frame (skip frameId=2, feed complete frameId=3 non-key) -> must request keyframe
+    LDUdpHeader pHdr;
+    memset(&pHdr, 0, sizeof(pHdr));
+    pHdr.type = LDUdpVideoChunk;
+    pHdr.flags = 0;
+    pHdr.sessionId = 1;
+    pHdr.frameId = 3;
+    pHdr.shardIdx = 0;
+    pHdr.shardCount = 1;
+    pHdr.timestampMs = 1266;
+    pHdr.payloadLen = 32;
+    pHdr.origLen = 32;
+    uint8_t dummyP[32] = {0};
+    NSData *droppedP = [asmblr ingestHeader:&pHdr payload:dummyP outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey];
+    assertTrue(droppedP == nil && needKey == YES && asmblr.waitingForKeyframe == YES, "P-frame after missing frameId must request keyframe");
+
+    // Subsequent IDR keyframe resets cleanly
+    pHdr.flags = 1;
+    pHdr.frameId = 4;
+    NSData *resynced = [asmblr ingestHeader:&pHdr payload:dummyP outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey];
+    assertTrue(resynced != nil && resynced.length == 32 && outKey == YES && !needKey && asmblr.waitingForKeyframe == NO,
+               "subsequent IDR must resync LDUDPAssembler cleanly");
+
+    printf("PASS: UDP AES-128-CTR + HMAC-SHA256 + XOR-FEC recovery & gap resync verified\n");
+}
+
 int main(int argc, const char * argv[]) {
     @autoreleasepool {
         alarm(30);
@@ -284,6 +426,7 @@ int main(int argc, const char * argv[]) {
         [NSUserDefaults.standardUserDefaults removeObjectForKey:@"ld.client.trustTokens"];
 
         testProtocolPackUnpack();
+        testUDPCryptoAndFECRecovery();
         NSString *h264Path = (argc >= 4) ? [NSString stringWithUTF8String:argv[3]] : nil;
         testVideoViewInputAndDecode(h264Path);
         testAudioPlayerConcurrency();
@@ -328,18 +471,38 @@ int main(int argc, const char * argv[]) {
         dispatch_semaphore_t rttSem = dispatch_semaphore_create(0);
         dispatch_semaphore_t clipSem = dispatch_semaphore_create(0);
         dispatch_semaphore_t fileSem = dispatch_semaphore_create(0);
+        dispatch_semaphore_t udpModeSem = dispatch_semaphore_create(0);
+        dispatch_semaphore_t udpFrameSem = dispatch_semaphore_create(0);
 
         __block BOOL welcomeOK = NO;
         __block NSString *issuedTrustToken = nil;
+        __block int welcomeUdpPort = 0;
         __block double measuredRtt = -1.0;
         __block NSString *echoedClip = nil;
         __block BOOL fileOK = NO;
         __block NSString *savedName = nil;
+        __block BOOL udpModeActive = NO;
+        __block NSData *udpVideoPayload = nil;
+        __block BOOL udpVideoIsKey = NO;
+        __block uint32_t udpVideoTs = 0;
 
         client.onWelcome = ^(NSDictionary *info) {
             welcomeOK = [info[@"ok"] boolValue];
             issuedTrustToken = info[@"trustToken"];
+            welcomeUdpPort = [info[@"udpPort"] intValue];
             dispatch_semaphore_signal(welcomeSem);
+        };
+        client.onTransportModeChanged = ^(BOOL usingUDP) {
+            if (usingUDP) {
+                udpModeActive = YES;
+                dispatch_semaphore_signal(udpModeSem);
+            }
+        };
+        client.onVideoFrame = ^(NSData *frameData, BOOL isKeyframe, uint32_t tsMs) {
+            udpVideoPayload = frameData;
+            udpVideoIsKey = isKeyframe;
+            udpVideoTs = tsMs;
+            dispatch_semaphore_signal(udpFrameSem);
         };
         client.onLatencyMs = ^(double rttMs) {
             if (measuredRtt < 0) {
@@ -409,8 +572,31 @@ int main(int argc, const char * argv[]) {
         assertTrue(savedData.length == sz && [sha256Data(savedData) isEqualToString:expectedSha], "transferred file SHA-256 matches byte-for-byte");
         [[NSFileManager defaultManager] removeItemAtPath:srcPath error:nil];
         [[NSFileManager defaultManager] removeItemAtPath:destPath error:nil];
-        [client disconnect];
         printf("PASS: 512 KB File Transfer SHA-256 verified (%s)\n", savedName.UTF8String);
+
+        // 2b. Verify live encrypted UDP handshake & fragmented XOR-FEC frame delivery
+        assertTrue(welcomeUdpPort > 0, "Welcome must advertise Host UDP port");
+        NSDate *udpDeadline = [NSDate dateWithTimeIntervalSinceNow:4.0];
+        while (!client.usingUDPTransport && dispatch_semaphore_wait(udpModeSem, DISPATCH_TIME_NOW) != 0) {
+            assertTrue([NSDate date].timeIntervalSince1970 < udpDeadline.timeIntervalSince1970, "timeout waiting live UDP transport activation");
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+        }
+        assertTrue(client.usingUDPTransport && udpModeActive, "client UDP transport must become active");
+
+        [client sendControlJSON:@{@"cmd": @"selftestSendUdpFrame"}];
+        while (dispatch_semaphore_wait(udpFrameSem, DISPATCH_TIME_NOW) != 0) {
+            assertTrue([NSDate date].timeIntervalSince1970 < udpDeadline.timeIntervalSince1970, "timeout waiting live UDP video frame");
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+        }
+        assertTrue(udpVideoPayload.length == 16384 && udpVideoIsKey == YES && udpVideoTs == 777,
+                   "live encrypted UDP frame metadata and 16384B size match");
+        const uint8_t *ub = (const uint8_t *)udpVideoPayload.bytes;
+        for (NSUInteger i = 0; i < 16384; i++) {
+            assertTrue(ub[i] == (uint8_t)(i & 0xFF), "live encrypted UDP frame byte matches");
+        }
+        printf("PASS: Live encrypted UDP handshake (port %d) + 16 KB fragmented frame delivery verified\n", welcomeUdpPort);
+
+        [client disconnect];
 
         // 3. Reconnect with EMPTY PIN using saved trustToken
         {

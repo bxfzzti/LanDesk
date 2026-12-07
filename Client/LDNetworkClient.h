@@ -13,6 +13,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property (nonatomic, readonly) BOOL isConnected;
 @property (nonatomic, readonly) BOOL isAuthenticated;
+@property (nonatomic, readonly) BOOL usingUDPTransport;
 @property (nonatomic, assign) int clientPixelWidth;
 @property (nonatomic, assign) int clientPixelHeight;
 @property (nonatomic, assign) int requestedMaxCaptureWidth;
@@ -27,6 +28,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) void (^onClipboard)(uint8_t kind, NSData *content);
 @property (nonatomic, copy, nullable) void (^onLatencyMs)(double rttMs);
 @property (nonatomic, copy, nullable) void (^onControlJSON)(NSDictionary *obj);
+@property (nonatomic, copy, nullable) void (^onTransportModeChanged)(BOOL usingUDP);
 
 - (void)startBrowsing;
 - (void)stopBrowsing;

@@ -1,5 +1,7 @@
 #import "LDNetworkClient.h"
 #import "LDLogger.h"
+#import "LDUDPAssembler.h"
+#import "../Shared/LanDeskUDP.h"
 #import <Security/Security.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <mach/mach_time.h>
@@ -14,13 +16,16 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 @interface LDNetworkClient ()
 @property (nonatomic, strong) dispatch_queue_t netQueue;
 @property (nonatomic, strong) dispatch_queue_t videoQueue;
+@property (nonatomic, strong) dispatch_queue_t udpQueue;
 @property (nonatomic, strong, nullable) nw_browser_t browser;
 @property (nonatomic, strong, nullable) nw_connection_t connection;
+@property (nonatomic, strong, nullable) nw_connection_t udpConnection;
 @property (nonatomic, strong) NSMutableData *recvBuffer;
 @property (nonatomic, assign) NSUInteger recvOffset;
 @property (nonatomic, strong) NSMutableArray<LDDiscoveredHost *> *hosts;
 @property (nonatomic, strong, nullable) dispatch_source_t pingTimer;
 @property (nonatomic, strong, nullable) dispatch_source_t connectTimeoutTimer;
+@property (nonatomic, strong, nullable) dispatch_source_t udpProbeTimer;
 
 @property (nonatomic, assign, readwrite) BOOL isConnected;
 @property (nonatomic, assign, readwrite) BOOL isAuthenticated;
@@ -35,11 +40,34 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 @property (nonatomic, strong) NSMutableDictionary<NSString *, void (^)(BOOL, NSString *)> *fileCallbacks;
 @property (nonatomic, assign) mach_timebase_info_data_t timebaseInfo;
 @property (nonatomic, assign) atomic_int pendingDecodeFrames;
-@property (nonatomic, assign) BOOL waitingForKeyframe;
+@property (nonatomic, assign) atomic_bool waitingForKeyframeAtomic;
+@property (nonatomic, assign) atomic_bool usingUDPAtomic;
+@property (nonatomic, assign) atomic_uint udpGeneration;
 @property (nonatomic, assign) NSTimeInterval lastDropKeyframeReqAt;
+@property (nonatomic, assign) NSTimeInterval lastUdpKeyframeReqAt;
+@property (nonatomic, assign) uint32_t udpSessionId;
+@property (nonatomic, strong, nullable) NSData *udpKey;
+@property (nonatomic, strong) LDUDPAssembler *udpAssembler;
+@property (nonatomic, assign) int udpProbeAttempts;
+@property (nonatomic, assign) uint32_t udpProbeSeq;
 @end
 
 @implementation LDNetworkClient
+
+- (BOOL)usingUDPTransport {
+    return atomic_load(&_usingUDPAtomic);
+}
+
+- (void)updateUsingUDP:(BOOL)usingUDP notify:(BOOL)notify {
+    BOOL prev = atomic_exchange(&_usingUDPAtomic, usingUDP);
+    if (notify && prev != usingUDP && self.onTransportModeChanged) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.onTransportModeChanged) {
+                self.onTransportModeChanged(usingUDP);
+            }
+        });
+    }
+}
 
 - (instancetype)init {
     self = [super init];
@@ -47,9 +75,12 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
         _netQueue = dispatch_queue_create("com.landesk.client.net", DISPATCH_QUEUE_SERIAL);
         dispatch_queue_attr_t vAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
         _videoQueue = dispatch_queue_create("com.landesk.client.video", vAttr);
+        dispatch_queue_attr_t uAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+        _udpQueue = dispatch_queue_create("com.landesk.client.udp", uAttr);
         _recvBuffer = [NSMutableData data];
         _hosts = [NSMutableArray array];
         _fileCallbacks = [NSMutableDictionary dictionary];
+        _udpAssembler = [[LDUDPAssembler alloc] init];
         mach_timebase_info(&_timebaseInfo);
 
         NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
@@ -61,6 +92,9 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
         _clientId = cid;
         _currentEndpointKey = @"";
         atomic_init(&_pendingDecodeFrames, 0);
+        atomic_init(&_waitingForKeyframeAtomic, false);
+        atomic_init(&_usingUDPAtomic, false);
+        atomic_init(&_udpGeneration, 0);
     }
     return self;
 }
@@ -77,6 +111,14 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
     if (_connectTimeoutTimer) {
         dispatch_source_cancel(_connectTimeoutTimer);
         _connectTimeoutTimer = nil;
+    }
+    if (_udpProbeTimer) {
+        dispatch_source_cancel(_udpProbeTimer);
+        _udpProbeTimer = nil;
+    }
+    if (_udpConnection) {
+        nw_connection_cancel(_udpConnection);
+        _udpConnection = nil;
     }
     if (_connection) {
         nw_connection_cancel(_connection);
@@ -241,10 +283,11 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 }
 
 - (void)startConnection:(nw_connection_t)conn {
+    [self stopUDPTransportNotify:NO];
     self.connection = conn;
     [self.recvBuffer setLength:0];
     self.recvOffset = 0;
-    self.waitingForKeyframe = NO;
+    atomic_store(&_waitingForKeyframeAtomic, false);
     atomic_store(&_pendingDecodeFrames, 0);
     nw_connection_set_queue(conn, self.netQueue);
 
@@ -308,10 +351,11 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
         self.connection = nil;
         nw_connection_cancel(c);
     }
+    [self stopUDPTransportNotify:NO];
     BOOL wasActive = self.isConnected || self.isAuthenticated;
     self.isConnected = NO;
     self.isAuthenticated = NO;
-    self.waitingForKeyframe = NO;
+    atomic_store(&_waitingForKeyframeAtomic, false);
     atomic_store(&_pendingDecodeFrames, 0);
     [self.recvBuffer setLength:0];
     self.recvOffset = 0;
@@ -344,7 +388,8 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
         @"trustThisDevice": @(self.trustThisDevice),
         @"bitrateMbps": @(self.pendingBitrateMbps),
         @"fps": @(self.pendingFps),
-        @"audioEnabled": @(self.pendingAudioEnabled)
+        @"audioEnabled": @(self.pendingAudioEnabled),
+        @"udpCapable": @YES
     } mutableCopy];
     if (storedToken.length > 0) {
         hello[@"trustToken"] = storedToken;
@@ -530,6 +575,19 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
             if (ok && [newToken isKindOfClass:NSString.class] && newToken.length > 0) {
                 [self storeTrustToken:newToken forKey:self.currentEndpointKey];
             }
+            if (ok) {
+                int udpPort = [obj[@"udpPort"] intValue];
+                uint32_t udpSid = [obj[@"udpSessionId"] unsignedIntValue];
+                NSString *udpKeyB64 = [obj[@"udpKey"] isKindOfClass:NSString.class] ? obj[@"udpKey"] : nil;
+                NSData *udpKeyData = udpKeyB64 ? [[NSData alloc] initWithBase64EncodedString:udpKeyB64 options:0] : nil;
+                NSString *remoteHost = [self currentTCPRemoteHostString];
+                if (remoteHost.length > 0 && udpPort > 0 && udpSid != 0 && udpKeyData.length == LD_UDP_KEY_SIZE) {
+                    [self startUDPTransportToHost:remoteHost port:(uint16_t)udpPort sessionId:udpSid key:udpKeyData];
+                } else {
+                    LDLogInfo(@"UDP info unavailable (host=%@ port=%d sid=%u keyLen=%lu); using TCP",
+                              remoteHost ?: @"nil", udpPort, udpSid, (unsigned long)udpKeyData.length);
+                }
+            }
             if (self.onWelcome) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     self.onWelcome(obj ?: @{});
@@ -548,35 +606,7 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
             if (self.onVideoFrame) {
                 BOOL isKey = (hdr->flags & 1) != 0;
                 uint32_t ts = hdr->timestampMs;
-                if (isKey) {
-                    self.waitingForKeyframe = NO;
-                } else {
-                    int pending = atomic_load(&self->_pendingDecodeFrames);
-                    if (self.waitingForKeyframe || pending >= 6) {
-                        if (!self.waitingForKeyframe) {
-                            LDLogInfo(@"Client video drop -> waitingForKeyframe pending=%d", pending);
-                        }
-                        self.waitingForKeyframe = YES;
-                        NSTimeInterval now = NSDate.date.timeIntervalSince1970;
-                        if (now - self.lastDropKeyframeReqAt > 0.4) {
-                            self.lastDropKeyframeReqAt = now;
-                            NSData *req = [NSJSONSerialization dataWithJSONObject:@{@"cmd": @"requestKeyframe"} options:0 error:nil];
-                            if (req) [self sendPacketType:LDMsgControl flags:0 payload:req tsMs:0];
-                        }
-                        break;
-                    }
-                }
-                atomic_fetch_add(&self->_pendingDecodeFrames, 1);
-                __weak typeof(self) weakSelf = self;
-                dispatch_async(self.videoQueue, ^{
-                    __strong typeof(weakSelf) self = weakSelf;
-                    if (self && self.onVideoFrame) {
-                        self.onVideoFrame(payload, isKey, ts);
-                    }
-                    if (self) {
-                        atomic_fetch_sub(&self->_pendingDecodeFrames, 1);
-                    }
-                });
+                [self enqueueVideoFramePayload:payload isKeyframe:isKey timestampMs:ts];
             }
             break;
         case LDMsgAudioPCM:
@@ -596,13 +626,20 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
             }
             break;
         case LDMsgControl:
-            if (payload.length > 0 && self.onControlJSON) {
+            if (payload.length > 0) {
                 NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:payload options:0 error:nil];
                 if ([obj isKindOfClass:NSDictionary.class]) {
-                    LDLogInfo(@"Control event=%@", obj[@"event"] ?: obj[@"cmd"] ?: @"unknown");
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        self.onControlJSON(obj);
-                    });
+                    NSString *ev = obj[@"event"];
+                    LDLogInfo(@"Control event=%@", ev ?: obj[@"cmd"] ?: @"unknown");
+                    if ([ev isEqualToString:@"transportMode"]) {
+                        BOOL nowUDP = [obj[@"mode"] isEqualToString:@"udp"];
+                        [self updateUsingUDP:nowUDP notify:YES];
+                    }
+                    if (self.onControlJSON) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            self.onControlJSON(obj);
+                        });
+                    }
                 }
             }
             break;
@@ -761,6 +798,269 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
             NSData *endJson = [NSJSONSerialization dataWithJSONObject:endObj options:0 error:nil];
             [self sendPacketType:LDMsgFileEnd flags:0 payload:endJson tsMs:0];
         });
+    });
+}
+
+#pragma mark - Encrypted UDP Video Lane
+
+- (nullable NSString *)currentTCPRemoteHostString {
+    if (!self.connection) return nil;
+    nw_path_t path = nw_connection_copy_current_path(self.connection);
+    nw_endpoint_t remoteEp = path ? nw_path_copy_effective_remote_endpoint(path) : nil;
+    if (!remoteEp) return nil;
+
+    NSString *host = nil;
+    if (nw_endpoint_get_type(remoteEp) == nw_endpoint_type_address) {
+        char *addrCStr = nw_endpoint_copy_address_string(remoteEp);
+        if (addrCStr) {
+            if (addrCStr[0] != '\0') {
+                host = [NSString stringWithUTF8String:addrCStr];
+            }
+            free(addrCStr);
+        }
+    }
+    if (host.length == 0) {
+        const char *hn = nw_endpoint_get_hostname(remoteEp);
+        if (hn && hn[0] != '\0') {
+            host = [NSString stringWithUTF8String:hn];
+        }
+    }
+    return host;
+}
+
+- (void)enqueueVideoFramePayload:(NSData *)payload isKeyframe:(BOOL)isKey timestampMs:(uint32_t)ts {
+    if (!self.onVideoFrame) return;
+    if (isKey) {
+        atomic_store(&_waitingForKeyframeAtomic, false);
+    } else {
+        int pending = atomic_load(&self->_pendingDecodeFrames);
+        BOOL waiting = atomic_load(&self->_waitingForKeyframeAtomic);
+        if (waiting || pending >= 6) {
+            if (!waiting) {
+                LDLogInfo(@"Client video drop -> waitingForKeyframe pending=%d", pending);
+            }
+            atomic_store(&_waitingForKeyframeAtomic, true);
+            NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+            if (now - self.lastDropKeyframeReqAt > 0.4) {
+                self.lastDropKeyframeReqAt = now;
+                [self sendControlJSON:@{@"cmd": @"requestKeyframe"}];
+            }
+            return;
+        }
+    }
+    atomic_fetch_add(&self->_pendingDecodeFrames, 1);
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(self.videoQueue, ^{
+        __strong typeof(weakSelf) self = weakSelf;
+        if (self && self.onVideoFrame) {
+            self.onVideoFrame(payload, isKey, ts);
+        }
+        if (self) {
+            atomic_fetch_sub(&self->_pendingDecodeFrames, 1);
+        }
+    });
+}
+
+- (void)stopUDPTransportNotify:(BOOL)notify {
+    atomic_fetch_add(&_udpGeneration, 1);
+    [self updateUsingUDP:NO notify:notify];
+    dispatch_async(self.udpQueue, ^{
+        if (self.udpProbeTimer) {
+            dispatch_source_cancel(self.udpProbeTimer);
+            self.udpProbeTimer = nil;
+        }
+        if (self.udpConnection) {
+            nw_connection_t uc = self.udpConnection;
+            self.udpConnection = nil;
+            nw_connection_cancel(uc);
+        }
+        self.udpSessionId = 0;
+        self.udpKey = nil;
+        self.udpProbeAttempts = 0;
+        [self.udpAssembler reset];
+    });
+}
+
+- (void)startUDPTransportToHost:(NSString *)host
+                           port:(uint16_t)port
+                      sessionId:(uint32_t)sessionId
+                            key:(NSData *)key {
+    uint32_t gen = atomic_fetch_add(&_udpGeneration, 1) + 1;
+    [self updateUsingUDP:NO notify:NO];
+    NSString *portStr = [NSString stringWithFormat:@"%u", port];
+    LDLogInfo(@"Starting UDP video probe to %@:%@ (sid=%u)", host, portStr, sessionId);
+
+    dispatch_async(self.udpQueue, ^{
+        if (atomic_load(&self->_udpGeneration) != gen) return;
+        if (self.udpProbeTimer) {
+            dispatch_source_cancel(self.udpProbeTimer);
+            self.udpProbeTimer = nil;
+        }
+        if (self.udpConnection) {
+            nw_connection_cancel(self.udpConnection);
+            self.udpConnection = nil;
+        }
+
+        self.udpSessionId = sessionId;
+        self.udpKey = key;
+        self.udpProbeAttempts = 0;
+        self.udpProbeSeq = 0;
+        [self.udpAssembler reset];
+
+        nw_parameters_t params = nw_parameters_create_secure_udp(NW_PARAMETERS_DISABLE_PROTOCOL, NW_PARAMETERS_DEFAULT_CONFIGURATION);
+        nw_endpoint_t ep = nw_endpoint_create_host(host.UTF8String, portStr.UTF8String);
+        nw_connection_t uconn = nw_connection_create(ep, params);
+        self.udpConnection = uconn;
+        nw_connection_set_queue(uconn, self.udpQueue);
+
+        __weak typeof(self) weakSelf = self;
+        nw_connection_set_state_changed_handler(uconn, ^(nw_connection_state_t state, nw_error_t error) {
+            __strong typeof(weakSelf) self = weakSelf;
+            if (!self || atomic_load(&self->_udpGeneration) != gen || self.udpConnection != uconn) return;
+            if (state == nw_connection_state_ready) {
+                [self udpReadLoopForConnection:uconn generation:gen];
+                [self startUDPProbeTimerForGeneration:gen];
+            } else if (state == nw_connection_state_failed || state == nw_connection_state_cancelled) {
+                if (error) {
+                    LDLogError(@"UDP connection state=%d errno=%d; falling back to TCP", (int)state, nw_error_get_error_code(error));
+                }
+                BOOL wasUDP = self.usingUDPTransport;
+                [self stopUDPTransportNotify:wasUDP];
+                if (wasUDP && self.isAuthenticated) {
+                    [self sendControlJSON:@{@"cmd": @"setVideoTransport", @"mode": @"tcp"}];
+                }
+            }
+        });
+
+        nw_connection_start(uconn);
+    });
+}
+
+- (void)startUDPProbeTimerForGeneration:(uint32_t)gen {
+    if (self.udpProbeTimer) {
+        dispatch_source_cancel(self.udpProbeTimer);
+    }
+    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.udpQueue);
+    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 0), 200 * NSEC_PER_MSEC, 30 * NSEC_PER_MSEC);
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(t, ^{
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self || atomic_load(&self->_udpGeneration) != gen || !self.udpConnection) return;
+
+        if (!self.usingUDPTransport) {
+            if (self.udpProbeAttempts >= 5) {
+                LDLogInfo(@"UDP probe timed out after 5 attempts; staying on TCP");
+                dispatch_source_cancel(t);
+                self.udpProbeTimer = nil;
+                return;
+            }
+            self.udpProbeAttempts += 1;
+        } else {
+            // Once active, send keepalive only once every 3s (15 * 200ms)
+            self.udpProbeAttempts += 1;
+            if (self.udpProbeAttempts % 15 != 0) {
+                return;
+            }
+        }
+        [self sendUDPProbeLocked];
+    });
+    dispatch_resume(t);
+    self.udpProbeTimer = t;
+}
+
+- (void)sendUDPProbeLocked {
+    if (!self.udpConnection || self.udpSessionId == 0 || self.udpKey.length != LD_UDP_KEY_SIZE) return;
+    self.udpProbeSeq += 1;
+    LDUdpHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.type = LDUdpHello;
+    hdr.sessionId = self.udpSessionId;
+    hdr.frameId = self.udpProbeSeq;
+    hdr.shardCount = 1;
+
+    uint8_t outBuf[LD_UDP_HEADER_SIZE + LD_UDP_TAG_SIZE];
+    size_t outLen = 0;
+    if (!ld_udp_seal_packet((const uint8_t *)self.udpKey.bytes, &hdr, NULL, outBuf, sizeof(outBuf), &outLen)) {
+        return;
+    }
+    dispatch_data_t ddata = dispatch_data_create(outBuf, outLen, self.udpQueue, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    nw_connection_send(self.udpConnection, ddata, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, true, ^(nw_error_t error) {
+        (void)error;
+    });
+}
+
+- (void)udpReadLoopForConnection:(nw_connection_t)uconn generation:(uint32_t)gen {
+    __weak typeof(self) weakSelf = self;
+    nw_connection_receive_message(uconn, ^(dispatch_data_t content, nw_content_context_t ctx, bool isComplete, nw_error_t error) {
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self || atomic_load(&self->_udpGeneration) != gen || self.udpConnection != uconn) return;
+
+        if (content && self.udpKey.length == LD_UDP_KEY_SIZE) {
+            size_t totalLen = dispatch_data_get_size(content);
+            if (totalLen >= LD_UDP_HEADER_SIZE + LD_UDP_TAG_SIZE && totalLen <= LD_UDP_MAX_PACKET) {
+                uint8_t rawBuf[LD_UDP_MAX_PACKET];
+                uint8_t *rawPtr = rawBuf;
+                __block size_t copied = 0;
+                dispatch_data_apply(content, ^bool(dispatch_data_t region, size_t offset, const void *buffer, size_t size) {
+                    size_t avail = MIN(size, (size_t)LD_UDP_MAX_PACKET - copied);
+                    if (avail > 0) {
+                        memcpy(rawPtr + copied, buffer, avail);
+                        copied += avail;
+                    }
+                    return (copied < (size_t)LD_UDP_MAX_PACKET);
+                });
+
+                LDUdpHeader hdr;
+                uint8_t plain[LD_UDP_MAX_CHUNK];
+                if (ld_udp_open_packet((const uint8_t *)self.udpKey.bytes, rawBuf, copied, &hdr, plain, sizeof(plain)) &&
+                    hdr.sessionId == self.udpSessionId) {
+                    if (hdr.type == LDUdpAck) {
+                        if (!self.usingUDPTransport) {
+                            LDLogInfo(@"UDP video transport active (sessionId=%u)", self.udpSessionId);
+                            [self updateUsingUDP:YES notify:YES];
+                        }
+                    } else if (hdr.type == LDUdpVideoConfig) {
+                        if (hdr.payloadLen > 0 && self.onVideoConfig) {
+                            NSData *cfg = [NSData dataWithBytes:plain length:hdr.payloadLen];
+                            dispatch_async(self.videoQueue, ^{
+                                if (self.onVideoConfig) {
+                                    self.onVideoConfig(cfg);
+                                }
+                            });
+                        }
+                    } else if (hdr.type == LDUdpVideoChunk || hdr.type == LDUdpVideoFec) {
+                        BOOL isKey = NO;
+                        uint32_t tsMs = 0;
+                        BOOL needKey = NO;
+                        NSData *frame = [self.udpAssembler ingestHeader:&hdr
+                                                                 payload:(hdr.payloadLen > 0 ? plain : NULL)
+                                                           outIsKeyframe:&isKey
+                                                          outTimestampMs:&tsMs
+                                                         outNeedKeyframe:&needKey];
+                        if (needKey) {
+                            NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+                            if (now - self.lastUdpKeyframeReqAt > 0.30) {
+                                self.lastUdpKeyframeReqAt = now;
+                                [self sendControlJSON:@{@"cmd": @"requestKeyframe"}];
+                            }
+                        }
+                        if (frame) {
+                            [self enqueueVideoFramePayload:frame isKeyframe:isKey timestampMs:tsMs];
+                        }
+                    }
+                }
+            }
+        }
+
+        if (error) {
+            BOOL wasUDP = self.usingUDPTransport;
+            [self stopUDPTransportNotify:wasUDP];
+            if (wasUDP && self.isAuthenticated) {
+                [self sendControlJSON:@{@"cmd": @"setVideoTransport", @"mode": @"tcp"}];
+            }
+            return;
+        }
+        [self udpReadLoopForConnection:uconn generation:gen];
     });
 }
 
