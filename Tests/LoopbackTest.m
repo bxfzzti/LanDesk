@@ -13,6 +13,12 @@
 @property (nonatomic, strong, readonly) CALayer *videoLayer;
 @end
 
+@interface LDNetworkClient (TestInspection)
+@property (nonatomic, assign, readonly) BOOL waitingForKeyframe;
+@property (nonatomic, assign, readonly) int activeDecodeFrames;
+- (void)enqueueVideoFramePayload:(NSData *)payload isKeyframe:(BOOL)isKey timestampMs:(uint32_t)ts;
+@end
+
 static void assertTrue(BOOL cond, const char *msg) {
     if (!cond) {
         fprintf(stderr, "FAIL: %s\n", msg);
@@ -419,6 +425,66 @@ static void testUDPCryptoAndFECRecovery(void) {
     printf("PASS: UDP AES-128-CTR + HMAC-SHA256 + XOR-FEC recovery & gap resync verified\n");
 }
 
+static void testClientVideoQueueNoDeathSpiral(void) {
+    LDNetworkClient *nc = [[LDNetworkClient alloc] init];
+    dispatch_semaphore_t enteredFirst = dispatch_semaphore_create(0);
+    dispatch_semaphore_t unblockFirst = dispatch_semaphore_create(0);
+    dispatch_semaphore_t drainedSem = dispatch_semaphore_create(0);
+
+    __block int decodedCount = 0;
+    __block BOOL sawPostRecoveryIDR = NO;
+    __block int postRecoveryPCount = 0;
+
+    nc.onVideoFrame = ^(NSData *frameData, BOOL isKey, uint32_t tsMs) {
+        if (tsMs == 1) {
+            decodedCount += 1;
+            dispatch_semaphore_signal(enteredFirst);
+            dispatch_semaphore_wait(unblockFirst, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+            return;
+        }
+        decodedCount += 1;
+        if (isKey && tsMs == 100) {
+            sawPostRecoveryIDR = YES;
+        } else if (!isKey && tsMs >= 101 && tsMs <= 105) {
+            postRecoveryPCount += 1;
+        }
+        if (decodedCount >= 7) {
+            dispatch_semaphore_signal(drainedSem);
+        }
+    };
+
+    NSData *dummy = [NSData dataWithBytes:"ABCD" length:4];
+    // 1. Frame #1 blocks videoQueue
+    [nc enqueueVideoFramePayload:dummy isKeyframe:YES timestampMs:1];
+    assertTrue(dispatch_semaphore_wait(enteredFirst, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
+               "first frame entered videoQueue");
+
+    // 2. Burst 20 P-frames -> triggers epoch flush at 16 & waitingForKeyframe = YES
+    for (uint32_t i = 0; i < 20; i++) {
+        [nc enqueueVideoFramePayload:dummy isKeyframe:NO timestampMs:(2 + i)];
+    }
+    assertTrue(nc.waitingForKeyframe == YES, "burst overflow must set waitingForKeyframe");
+    assertTrue(nc.activeDecodeFrames == 0, "epoch flush must reset activeDecodeFrames to 0");
+
+    // 3. Enqueue recovery IDR + 5 P-frames while frame #1 is still finishing
+    [nc enqueueVideoFramePayload:dummy isKeyframe:YES timestampMs:100];
+    for (uint32_t i = 1; i <= 5; i++) {
+        [nc enqueueVideoFramePayload:dummy isKeyframe:NO timestampMs:(100 + i)];
+    }
+
+    // 4. Unblock frame #1 and ensure stale frames are skipped cleanly and new epoch delivers 6 frames
+    dispatch_semaphore_signal(unblockFirst);
+    assertTrue(dispatch_semaphore_wait(drainedSem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0,
+               "recovery IDR + post-recovery P-frames must drain cleanly without death spiral");
+
+    usleep(50000);
+    assertTrue(decodedCount == 7, "only frame #1 + recovery IDR + 5 P-frames should decode (15 stale frames flushed)");
+    assertTrue(sawPostRecoveryIDR == YES && postRecoveryPCount == 5, "all recovery frames delivered");
+    assertTrue(nc.waitingForKeyframe == NO && nc.activeDecodeFrames == 0, "videoGate returns cleanly to 0 pending");
+
+    printf("PASS: Client decode epoch flush prevents pending>=16 -> fps=0 death spiral\n");
+}
+
 int main(int argc, const char * argv[]) {
     @autoreleasepool {
         alarm(30);
@@ -427,6 +493,7 @@ int main(int argc, const char * argv[]) {
 
         testProtocolPackUnpack();
         testUDPCryptoAndFECRecovery();
+        testClientVideoQueueNoDeathSpiral();
         NSString *h264Path = (argc >= 4) ? [NSString stringWithUTF8String:argv[3]] : nil;
         testVideoViewInputAndDecode(h264Path);
         testAudioPlayerConcurrency();

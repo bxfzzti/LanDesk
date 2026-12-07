@@ -15,6 +15,7 @@ final class VideoEncoder {
     private let configLock = NSLock()
     private var lastPixelBuffer: CVPixelBuffer?
     private var lastPts: CMTime = .zero
+    private var lastSubmittedPts: CMTime = .invalid
     private var lastTimestampMs: UInt32 = 0
     private var lastForcedIdrAtNs: UInt64 = 0
 
@@ -68,7 +69,9 @@ final class VideoEncoder {
                 return
             }
             self.lastForcedIdrAtNs = nowNs
-            let basePts = self.lastPts.isValid ? self.lastPts : .zero
+            let basePts = self.lastSubmittedPts.isValid
+                ? self.lastSubmittedPts
+                : (self.lastPts.isValid ? self.lastPts : .zero)
             let nextPts = CMTimeAdd(basePts, CMTime(value: 1, timescale: 1000))
             self.lastPts = nextPts
             self.lastTimestampMs = self.lastTimestampMs &+ 1
@@ -96,20 +99,25 @@ final class VideoEncoder {
                 self.forceNextKeyframe = true
                 self.createSessionLocked()
             }
+            var submitPts = pts
+            if self.lastSubmittedPts.isValid && CMTimeCompare(submitPts, self.lastSubmittedPts) <= 0 {
+                submitPts = CMTimeAdd(self.lastSubmittedPts, CMTime(value: 1, timescale: 1000))
+            }
             self.lastPixelBuffer = pixelBuffer
-            self.lastPts = pts
+            self.lastPts = submitPts
             self.lastTimestampMs = timestampMs
 
             let forceKey = self.forceNextKeyframe
             if forceKey {
                 self.forceNextKeyframe = false
             }
-            self.encodeLocked(pixelBuffer: pixelBuffer, pts: pts, timestampMs: timestampMs, forceKey: forceKey)
+            self.encodeLocked(pixelBuffer: pixelBuffer, pts: submitPts, timestampMs: timestampMs, forceKey: forceKey)
         }
     }
 
     private func encodeLocked(pixelBuffer: CVPixelBuffer, pts: CMTime, timestampMs: UInt32, forceKey: Bool) {
         guard let sess = self.session else { return }
+        self.lastSubmittedPts = pts
         var frameProps: CFDictionary?
         if forceKey {
             frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
@@ -143,6 +151,7 @@ final class VideoEncoder {
             session = nil
         }
         lastPixelBuffer = nil
+        lastSubmittedPts = .invalid
         configLock.lock()
         lastConfigData = nil
         configLock.unlock()
@@ -187,8 +196,8 @@ final class VideoEncoder {
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 15))
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 15.0))
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 5))
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 5.0))
         self.session = sess
         applyRatePropertiesLocked()
         let prepStatus = VTCompressionSessionPrepareToEncodeFrames(sess)

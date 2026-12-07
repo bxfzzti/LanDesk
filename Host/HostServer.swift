@@ -158,13 +158,17 @@ final class HostServer: @unchecked Sendable {
         }
         encoder.onFrame = { [weak self] frameData, isKey, tsMs in
             guard let self = self, let sess = self.activeSession, sess.authenticated else { return }
-            self.sentFrames += 1
-            self.sentBytes += frameData.count
             let maxUdpFrame = Int(LD_UDP_MAX_CHUNKS) * Int(LD_UDP_MAX_CHUNK)
             if self.isUdpTransportActive() && frameData.count <= maxUdpFrame {
                 self.udpQueue.async { [weak self] in
                     guard let self = self else { return }
-                    if !self.sendVideoFrameOverUDP(frameData: frameData, isKey: isKey, tsMs: tsMs) {
+                    if self.sendVideoFrameOverUDP(frameData: frameData, isKey: isKey, tsMs: tsMs) {
+                        self.networkQueue.async { [weak self] in
+                            guard let self = self else { return }
+                            self.sentFrames += 1
+                            self.sentBytes += frameData.count
+                        }
+                    } else {
                         sess.send(type: UInt8(LDMsgVideoFrame.rawValue), flags: isKey ? 1 : 0, payload: frameData, tsMs: tsMs, isVideoDelta: !isKey)
                     }
                 }
@@ -663,6 +667,11 @@ final class HostServer: @unchecked Sendable {
             guard let self = self else { return }
             self.capture.requestImmediateFrame()
             self.encoder.forceKeyframe(reencodeLastFrame: true)
+        }
+        sess.onVideoSent = { [weak self] byteCount in
+            guard let self = self else { return }
+            self.sentFrames += 1
+            self.sentBytes += byteCount
         }
         sess.onPacket = { [weak self, weak sess] header, payload in
             guard let self = self, let sess = sess else { return }
@@ -1304,6 +1313,7 @@ final class HostServer: @unchecked Sendable {
         var onPacket: ((LDFrameHeader, Data) -> Void)?
         var onClose: (() -> Void)?
         var onNeedKeyframe: (() -> Void)?
+        var onVideoSent: ((Int) -> Void)?
 
         private var recvBuffer = Data()
         private var recvOffset = 0
@@ -1357,13 +1367,22 @@ final class HostServer: @unchecked Sendable {
                 } else if isVideoDelta {
                     // Never send P-frames after a dropped P-frame; wait for clean IDR keyframe
                     if self.waitingForKeyframe {
+                        if self.pendingVideoWrites <= 2 {
+                            let nowNs = DispatchTime.now().uptimeNanoseconds
+                            let elapsed = nowNs >= self.lastCongestionKeyframeNs ? (nowNs - self.lastCongestionKeyframeNs) : 600_000_000
+                            if elapsed >= 600_000_000 {
+                                self.lastCongestionKeyframeNs = nowNs
+                                HostLog.info("Host TCP drained (pendingWrites=\(self.pendingVideoWrites)); requesting IDR recovery")
+                                self.onNeedKeyframe?()
+                            }
+                        }
                         return
                     }
-                    if self.pendingVideoWrites >= 6 || self.pendingVideoBytes >= 2_500_000 {
+                    if self.pendingVideoWrites >= 16 || self.pendingVideoBytes >= 4_000_000 {
                         self.waitingForKeyframe = true
                         let nowNs = DispatchTime.now().uptimeNanoseconds
-                        let elapsed = nowNs >= self.lastCongestionKeyframeNs ? (nowNs - self.lastCongestionKeyframeNs) : 500_000_000
-                        if elapsed >= 500_000_000 {
+                        let elapsed = nowNs >= self.lastCongestionKeyframeNs ? (nowNs - self.lastCongestionKeyframeNs) : 400_000_000
+                        if elapsed >= 400_000_000 {
                             self.lastCongestionKeyframeNs = nowNs
                             HostLog.info("Host congestion drop: pendingWrites=\(self.pendingVideoWrites) pendingBytes=\(self.pendingVideoBytes)")
                             self.onNeedKeyframe?()
@@ -1383,6 +1402,7 @@ final class HostServer: @unchecked Sendable {
                 if isVideoPacket {
                     self.pendingVideoWrites += 1
                     self.pendingVideoBytes += packetBytes
+                    self.onVideoSent?(payload.count)
                 }
                 self.connection.send(content: packet, completion: .contentProcessed { [weak sess = self] err in
                     sess?.queue.async {

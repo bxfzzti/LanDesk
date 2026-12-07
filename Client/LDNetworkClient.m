@@ -17,6 +17,7 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 @property (nonatomic, strong) dispatch_queue_t netQueue;
 @property (nonatomic, strong) dispatch_queue_t videoQueue;
 @property (nonatomic, strong) dispatch_queue_t udpQueue;
+@property (nonatomic, strong) NSLock *videoGateLock;
 @property (nonatomic, strong, nullable) nw_browser_t browser;
 @property (nonatomic, strong, nullable) nw_connection_t connection;
 @property (nonatomic, strong, nullable) nw_connection_t udpConnection;
@@ -39,8 +40,9 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 
 @property (nonatomic, strong) NSMutableDictionary<NSString *, void (^)(BOOL, NSString *)> *fileCallbacks;
 @property (nonatomic, assign) mach_timebase_info_data_t timebaseInfo;
-@property (nonatomic, assign) atomic_int pendingDecodeFrames;
-@property (nonatomic, assign) atomic_bool waitingForKeyframeAtomic;
+@property (nonatomic, assign) uint32_t decodeEpoch;
+@property (nonatomic, assign) int activeDecodeFrames;
+@property (nonatomic, assign) BOOL waitingForKeyframe;
 @property (nonatomic, assign) atomic_bool usingUDPAtomic;
 @property (nonatomic, assign) atomic_uint udpGeneration;
 @property (nonatomic, assign) NSTimeInterval lastDropKeyframeReqAt;
@@ -69,6 +71,15 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
     }
 }
 
+- (void)resetVideoGate {
+    [self.videoGateLock lock];
+    self.decodeEpoch += 1;
+    self.activeDecodeFrames = 0;
+    self.waitingForKeyframe = NO;
+    self.lastDropKeyframeReqAt = 0;
+    [self.videoGateLock unlock];
+}
+
 - (instancetype)init {
     self = [super init];
     if (self) {
@@ -77,6 +88,8 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
         _videoQueue = dispatch_queue_create("com.landesk.client.video", vAttr);
         dispatch_queue_attr_t uAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
         _udpQueue = dispatch_queue_create("com.landesk.client.udp", uAttr);
+        _videoGateLock = [[NSLock alloc] init];
+        _decodeEpoch = 1;
         _recvBuffer = [NSMutableData data];
         _hosts = [NSMutableArray array];
         _fileCallbacks = [NSMutableDictionary dictionary];
@@ -91,8 +104,6 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
         }
         _clientId = cid;
         _currentEndpointKey = @"";
-        atomic_init(&_pendingDecodeFrames, 0);
-        atomic_init(&_waitingForKeyframeAtomic, false);
         atomic_init(&_usingUDPAtomic, false);
         atomic_init(&_udpGeneration, 0);
     }
@@ -287,8 +298,7 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
     self.connection = conn;
     [self.recvBuffer setLength:0];
     self.recvOffset = 0;
-    atomic_store(&_waitingForKeyframeAtomic, false);
-    atomic_store(&_pendingDecodeFrames, 0);
+    [self resetVideoGate];
     nw_connection_set_queue(conn, self.netQueue);
 
     if (self.connectTimeoutTimer) {
@@ -355,8 +365,7 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
     BOOL wasActive = self.isConnected || self.isAuthenticated;
     self.isConnected = NO;
     self.isAuthenticated = NO;
-    atomic_store(&_waitingForKeyframeAtomic, false);
-    atomic_store(&_pendingDecodeFrames, 0);
+    [self resetVideoGate];
     [self.recvBuffer setLength:0];
     self.recvOffset = 0;
 
@@ -830,34 +839,63 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 
 - (void)enqueueVideoFramePayload:(NSData *)payload isKeyframe:(BOOL)isKey timestampMs:(uint32_t)ts {
     if (!self.onVideoFrame) return;
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    uint32_t myEpoch = 0;
+    BOOL shouldSendReq = NO;
+
+    [self.videoGateLock lock];
     if (isKey) {
-        atomic_store(&_waitingForKeyframeAtomic, false);
+        self.waitingForKeyframe = NO;
+        self.decodeEpoch += 1;
+        myEpoch = self.decodeEpoch;
+        self.activeDecodeFrames = 1;
+        self.lastDropKeyframeReqAt = 0;
     } else {
-        int pending = atomic_load(&self->_pendingDecodeFrames);
-        BOOL waiting = atomic_load(&self->_waitingForKeyframeAtomic);
-        if (waiting || pending >= 6) {
-            if (!waiting) {
-                LDLogInfo(@"Client video drop -> waitingForKeyframe pending=%d", pending);
-            }
-            atomic_store(&_waitingForKeyframeAtomic, true);
-            NSTimeInterval now = NSDate.date.timeIntervalSince1970;
-            if (now - self.lastDropKeyframeReqAt > 0.4) {
+        if (self.waitingForKeyframe) {
+            if (now - self.lastDropKeyframeReqAt >= 0.6) {
                 self.lastDropKeyframeReqAt = now;
+                shouldSendReq = YES;
+            }
+            [self.videoGateLock unlock];
+            if (shouldSendReq) {
                 [self sendControlJSON:@{@"cmd": @"requestKeyframe"}];
             }
             return;
         }
+        if (self.activeDecodeFrames >= 16) {
+            LDLogInfo(@"Client video drop -> waitingForKeyframe activePending=%d", self.activeDecodeFrames);
+            self.waitingForKeyframe = YES;
+            self.decodeEpoch += 1;
+            self.activeDecodeFrames = 0;
+            self.lastDropKeyframeReqAt = now;
+            [self.videoGateLock unlock];
+            [self sendControlJSON:@{@"cmd": @"requestKeyframe"}];
+            return;
+        }
+        self.activeDecodeFrames += 1;
+        myEpoch = self.decodeEpoch;
     }
-    atomic_fetch_add(&self->_pendingDecodeFrames, 1);
+    [self.videoGateLock unlock];
+
     __weak typeof(self) weakSelf = self;
     dispatch_async(self.videoQueue, ^{
         __strong typeof(weakSelf) self = weakSelf;
-        if (self && self.onVideoFrame) {
+        if (!self) return;
+
+        [self.videoGateLock lock];
+        BOOL stale = (myEpoch != self.decodeEpoch);
+        [self.videoGateLock unlock];
+        if (stale) return;
+
+        if (self.onVideoFrame) {
             self.onVideoFrame(payload, isKey, ts);
         }
-        if (self) {
-            atomic_fetch_sub(&self->_pendingDecodeFrames, 1);
+
+        [self.videoGateLock lock];
+        if (myEpoch == self.decodeEpoch && self.activeDecodeFrames > 0) {
+            self.activeDecodeFrames -= 1;
         }
+        [self.videoGateLock unlock];
     });
 }
 

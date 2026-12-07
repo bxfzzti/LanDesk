@@ -167,27 +167,37 @@ private func runHostComponentSelfTests(h264OutPath: String) -> Int32 {
     assertHost(!ScreenCaptureManager.shouldEmitFrame(nowNs: baseNs + 20_000_000_000, lastInputNs: baseNs, lastEmitNs: baseNs + 19_870_000_000, configuredFps: 60), "long idle (20.0s) must throttle 130ms interval")
     assertHost(ScreenCaptureManager.shouldEmitFrame(nowNs: baseNs + 20_000_000_000, lastInputNs: baseNs, lastEmitNs: baseNs + 19_740_000_000, configuredFps: 60), "long idle (20.0s) must allow 260ms interval (~4fps)")
     // 1d. Verify forceKeyframe(reencodeLastFrame: true) emits fresh SPS/PPS + IDR on static screen
+    //     and subsequent encode with earlier/duplicate PTS is clamped monotonically without error.
     let reEnc = VideoEncoder()
     let reLock = NSLock()
     var reCfg: Data?
     var reKeyCount = 0
+    var reTotalCount = 0
     let firstSem = DispatchSemaphore(value: 0)
     let secondSem = DispatchSemaphore(value: 0)
+    let thirdSem = DispatchSemaphore(value: 0)
     reEnc.onConfig = { cfg in
         reLock.lock()
         reCfg = cfg
         reLock.unlock()
     }
     reEnc.onFrame = { data, isKey, _ in
-        guard isKey && data.count > 100 else { return }
+        guard !data.isEmpty else { return }
         reLock.lock()
-        reKeyCount += 1
-        let cnt = reKeyCount
+        reTotalCount += 1
+        let total = reTotalCount
+        if isKey && data.count > 100 {
+            reKeyCount += 1
+        }
+        let keys = reKeyCount
         reLock.unlock()
-        if cnt == 1 {
+        if isKey && data.count > 100 && keys == 1 {
             firstSem.signal()
-        } else if cnt >= 2 {
+        } else if isKey && data.count > 100 && keys >= 2 {
             secondSem.signal()
+        }
+        if total >= 3 {
+            thirdSem.signal()
         }
     }
     reEnc.configure(width: 1280, height: 800, fps: 30, bitrateMbps: 10)
@@ -211,6 +221,11 @@ private func runHostComponentSelfTests(h264OutPath: String) -> Int32 {
     reLock.unlock()
     reEnc.forceKeyframe(reencodeLastFrame: true)
     assertHost(secondSem.wait(timeout: .now() + 3.0) == .success, "forceKeyframe(reencodeLastFrame: true) must emit fresh IDR without new encode call")
+    if let px = staticPb {
+        // Submit an earlier/duplicate PTS immediately after forced static IDR to verify monotonic PTS clamping
+        reEnc.encode(pixelBuffer: px, pts: CMTime(value: 1, timescale: 30), timestampMs: 33)
+    }
+    assertHost(thirdSem.wait(timeout: .now() + 3.0) == .success, "subsequent frame with duplicate PTS after forced IDR must encode cleanly")
     reLock.lock()
     let gotReCfg = (reCfg?.count ?? 0) >= 10
     reLock.unlock()
