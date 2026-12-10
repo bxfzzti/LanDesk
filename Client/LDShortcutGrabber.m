@@ -39,6 +39,23 @@ static CGEventRef GrabEventCallback(CGEventTapProxy proxy, CGEventType type, CGE
         return NULL;
     }
 
+    // Local HUD toggle: Ctrl + Option + Cmd + H (keyCode 4)
+    BOOL isHudHotkey = (type == kCGEventKeyDown) &&
+                       (keyCode == 4) &&
+                       ((flags & kCGEventFlagMaskControl) != 0) &&
+                       ((flags & kCGEventFlagMaskAlternate) != 0) &&
+                       ((flags & kCGEventFlagMaskCommand) != 0);
+    if (isHudHotkey) {
+        if (grabber.onToggleHudHotkey) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (grabber.onToggleHudHotkey) {
+                    grabber.onToggleHudHotkey();
+                }
+            });
+        }
+        return NULL;
+    }
+
     if (grabber.onKeyPayload) {
         LDKeyPayload k;
         if (type == kCGEventKeyDown) {

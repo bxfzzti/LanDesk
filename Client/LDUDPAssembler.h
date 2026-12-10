@@ -10,6 +10,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign, readonly) uint64_t fecRecoveredPackets;
 @property (nonatomic, assign, readonly) uint64_t droppedFrames;
 @property (nonatomic, assign) BOOL waitingForKeyframe;
+@property (nonatomic, assign) BOOL independentFrames;
 
 - (void)reset;
 

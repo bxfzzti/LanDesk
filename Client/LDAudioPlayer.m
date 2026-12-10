@@ -1,13 +1,50 @@
 #import "LDAudioPlayer.h"
 #import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <QuartzCore/QuartzCore.h>
 #import <stdatomic.h>
+
+typedef struct {
+    const uint8_t *ptr;
+    UInt32 len;
+    BOOL consumed;
+    AudioStreamPacketDescription pktDesc;
+} LDAACInputCtx;
+
+static OSStatus LDAACDecoderInputProc(AudioConverterRef conv,
+                                      UInt32 *ioNumPackets,
+                                      AudioBufferList *ioData,
+                                      AudioStreamPacketDescription **outDesc,
+                                      void *inUserData) {
+    LDAACInputCtx *ctx = (LDAACInputCtx *)inUserData;
+    if (!ctx || ctx->consumed || ctx->len == 0) {
+        *ioNumPackets = 0;
+        return -1;
+    }
+    ioData->mNumberBuffers = 1;
+    ioData->mBuffers[0].mNumberChannels = 2;
+    ioData->mBuffers[0].mData = (void *)ctx->ptr;
+    ioData->mBuffers[0].mDataByteSize = ctx->len;
+    ctx->pktDesc.mStartOffset = 0;
+    ctx->pktDesc.mVariableFramesInPacket = 0;
+    ctx->pktDesc.mDataByteSize = ctx->len;
+    if (outDesc) {
+        *outDesc = &ctx->pktDesc;
+    }
+    ctx->consumed = YES;
+    *ioNumPackets = 1;
+    return noErr;
+}
 
 @interface LDAudioPlayer ()
 @property (nonatomic, strong) dispatch_queue_t audioQueue;
 @property (nonatomic, strong, nullable) AVAudioEngine *engine;
 @property (nonatomic, strong, nullable) AVAudioPlayerNode *playerNode;
 @property (nonatomic, strong) AVAudioFormat *format;
+@property (nonatomic, assign) AudioConverterRef aacDecoder;
+@property (nonatomic, strong, nullable) NSData *aacCookie;
+@property (nonatomic, assign) uint16_t lastAacSeq;
+@property (nonatomic, assign) BOOL hasLastAacSeq;
 @property (nonatomic, assign) BOOL enabled;
 @property (nonatomic, assign) BOOL needsRestart;
 @property (nonatomic, assign) CFTimeInterval lastAudioAt;
@@ -34,6 +71,10 @@
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [self stop];
+    if (_aacDecoder) {
+        AudioConverterDispose(_aacDecoder);
+        _aacDecoder = NULL;
+    }
 }
 
 - (void)handleConfigChange:(NSNotification *)note {
@@ -148,6 +189,114 @@
             left[i] = (float)src[i * 2] * inv;
             right[i] = (float)src[i * 2 + 1] * inv;
         }
+
+        atomic_fetch_add(&self->_queuedBuffers, 1);
+        __weak typeof(self) weakSelf = self;
+        @try {
+            [self.playerNode scheduleBuffer:buf completionHandler:^{
+                __strong typeof(weakSelf) self = weakSelf;
+                if (self) {
+                    atomic_fetch_sub(&self->_queuedBuffers, 1);
+                }
+            }];
+        } @catch (NSException *ex) {
+            atomic_fetch_sub(&self->_queuedBuffers, 1);
+            self.needsRestart = YES;
+        }
+    });
+}
+
+- (void)configureAACELDWithMagicCookie:(NSData *)cookie {
+    NSData *cookieCopy = [cookie copy];
+    dispatch_async(self.audioQueue, ^{
+        self.aacCookie = cookieCopy;
+        self.hasLastAacSeq = NO;
+        [self rebuildAACDecoderLocked];
+    });
+}
+
+- (BOOL)rebuildAACDecoderLocked {
+    if (_aacDecoder) {
+        AudioConverterDispose(_aacDecoder);
+        _aacDecoder = NULL;
+    }
+    AudioStreamBasicDescription inFmt;
+    memset(&inFmt, 0, sizeof(inFmt));
+    inFmt.mSampleRate = 48000.0;
+    inFmt.mFormatID = kAudioFormatMPEG4AAC_ELD;
+    inFmt.mChannelsPerFrame = 2;
+    inFmt.mFramesPerPacket = 512;
+
+    AudioConverterRef dec = NULL;
+    OSStatus st = AudioConverterNew(&inFmt, self.format.streamDescription, &dec);
+    if (st != noErr || !dec) {
+        NSLog(@"LDAudioPlayer AudioConverterNew(AAC-ELD decode) failed: %d", (int)st);
+        return NO;
+    }
+    if (self.aacCookie.length > 0) {
+        AudioConverterSetProperty(dec, kAudioConverterDecompressionMagicCookie, (UInt32)self.aacCookie.length, self.aacCookie.bytes);
+    }
+    _aacDecoder = dec;
+    return YES;
+}
+
+- (nullable AVAudioPCMBuffer *)decodeAACELDLocked:(NSData *)aacData {
+    if (!_aacDecoder && ![self rebuildAACDecoderLocked]) {
+        return nil;
+    }
+    AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:self.format frameCapacity:512];
+    if (!buf) return nil;
+    buf.frameLength = 512;
+
+    LDAACInputCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ptr = (const uint8_t *)aacData.bytes;
+    ctx.len = (UInt32)aacData.length;
+    ctx.consumed = NO;
+
+    UInt32 outFrames = 512;
+    AudioBufferList *abl = buf.mutableAudioBufferList;
+    OSStatus st = AudioConverterFillComplexBuffer(_aacDecoder, LDAACDecoderInputProc, &ctx, &outFrames, abl, NULL);
+    if (st != noErr || outFrames == 0) {
+        return nil;
+    }
+    buf.frameLength = outFrames;
+    return buf;
+}
+
+- (nullable AVAudioPCMBuffer *)decodeAACELDFrameForTest:(NSData *)aacData {
+    __block AVAudioPCMBuffer *outBuf = nil;
+    dispatch_sync(self.audioQueue, ^{
+        outBuf = [self decodeAACELDLocked:aacData];
+    });
+    return outBuf;
+}
+
+- (void)enqueueAACELDFrame:(NSData *)aacData sequence:(uint16_t)seq {
+    if (self.muted || aacData.length == 0) return;
+    if (atomic_load(&_queuedBuffers) >= 4) {
+        return;
+    }
+    dispatch_async(self.audioQueue, ^{
+        if (!self.enabled || self.muted) return;
+        if (self.hasLastAacSeq) {
+            int16_t delta = (int16_t)(seq - self.lastAacSeq);
+            if (delta <= 0) {
+                return;
+            }
+        }
+        self.lastAacSeq = seq;
+        self.hasLastAacSeq = YES;
+        self.lastAudioAt = CACurrentMediaTime();
+
+        AVAudioPCMBuffer *buf = [self decodeAACELDLocked:aacData];
+        if (!buf) return;
+
+        if (self.needsRestart || !self.engine || !self.engine.isRunning || !self.playerNode) {
+            [self startEngineLocked];
+            if (!self.engine || !self.engine.isRunning || !self.playerNode) return;
+        }
+        if (atomic_load(&_queuedBuffers) >= 4) return;
 
         atomic_fetch_add(&self->_queuedBuffers, 1);
         __weak typeof(self) weakSelf = self;

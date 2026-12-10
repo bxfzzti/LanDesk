@@ -9,6 +9,8 @@
 @property (nonatomic, assign) NSUInteger activeWidth;
 @property (nonatomic, assign) NSUInteger activeHeight;
 @property (nonatomic, assign) BOOL activeHiDPI;
+@property (nonatomic, assign) NSUInteger activePhysWmm;
+@property (nonatomic, assign) NSUInteger activePhysHmm;
 @property (nonatomic, strong) dispatch_queue_t displayQueue;
 @property (nonatomic, strong) NSMutableArray<NSNumber *> *mirroredDisplays;
 @end
@@ -40,32 +42,26 @@
                          refreshRate:(double)refreshRate
                                hiDPI:(BOOL)hiDPI
                                 name:(NSString *)name {
+    return [self enableWithWidth:width
+                          height:height
+                     refreshRate:refreshRate
+                           hiDPI:hiDPI
+                 physicalWidthMm:0.0
+                physicalHeightMm:0.0
+                            name:name];
+}
+
+- (CGDirectDisplayID)enableWithWidth:(NSUInteger)width
+                              height:(NSUInteger)height
+                         refreshRate:(double)refreshRate
+                               hiDPI:(BOOL)hiDPI
+                     physicalWidthMm:(double)physicalWidthMm
+                    physicalHeightMm:(double)physicalHeightMm
+                                name:(NSString *)name {
     @synchronized(self) {
         if (![LDVirtualDisplayController isSupported]) {
             return 0;
         }
-
-        if (self.virtualDisplay != nil &&
-            self.activeDisplayID != 0 &&
-            CGDisplayIsActive(self.activeDisplayID) &&
-            self.activeWidth == width &&
-            self.activeHeight == height &&
-            self.activeHiDPI == hiDPI) {
-            return self.activeDisplayID;
-        }
-
-        [self disable];
-
-        Class descCls = NSClassFromString(@"CGVirtualDisplayDescriptor");
-        Class modeCls = NSClassFromString(@"CGVirtualDisplayMode");
-        Class settingsCls = NSClassFromString(@"CGVirtualDisplaySettings");
-        Class dispCls = NSClassFromString(@"CGVirtualDisplay");
-
-        id descriptor = [[descCls alloc] init];
-        if (!descriptor) return 0;
-
-        ((void (*)(id, SEL, dispatch_queue_t))objc_msgSend)(descriptor, @selector(setQueue:), self.displayQueue);
-        ((void (*)(id, SEL, NSString *))objc_msgSend)(descriptor, @selector(setName:), name ?: @"LanDesk Virtual");
 
         NSUInteger pixelW = hiDPI ? width * 2 : width;
         NSUInteger pixelH = hiDPI ? height * 2 : height;
@@ -82,8 +78,43 @@
             pixelH = height;
         }
 
-        double mmWidth = 331.0;
-        double mmHeight = (pixelW > 0) ? (mmWidth * ((double)pixelH / (double)pixelW)) : 207.0;
+        double mmWidth = 0.0;
+        double mmHeight = 0.0;
+        if (physicalWidthMm >= 120.0 && physicalWidthMm <= 2000.0 &&
+            physicalHeightMm >= 80.0 && physicalHeightMm <= 1500.0) {
+            mmWidth = physicalWidthMm;
+            mmHeight = physicalHeightMm;
+        } else {
+            double ppi = hiDPI ? 227.0 : (pixelW <= 1600 ? 127.5 : 110.0);
+            mmWidth = (pixelW > 0) ? (((double)pixelW / ppi) * 25.4) : 286.4;
+            mmHeight = (pixelH > 0) ? (((double)pixelH / ppi) * 25.4) : 179.0;
+        }
+        NSUInteger reqPhysW = (NSUInteger)llround(mmWidth);
+        NSUInteger reqPhysH = (NSUInteger)llround(mmHeight);
+
+        if (self.virtualDisplay != nil &&
+            self.activeDisplayID != 0 &&
+            CGDisplayIsActive(self.activeDisplayID) &&
+            self.activeWidth == width &&
+            self.activeHeight == height &&
+            self.activeHiDPI == hiDPI &&
+            self.activePhysWmm == reqPhysW &&
+            self.activePhysHmm == reqPhysH) {
+            return self.activeDisplayID;
+        }
+
+        [self disable];
+
+        Class descCls = NSClassFromString(@"CGVirtualDisplayDescriptor");
+        Class modeCls = NSClassFromString(@"CGVirtualDisplayMode");
+        Class settingsCls = NSClassFromString(@"CGVirtualDisplaySettings");
+        Class dispCls = NSClassFromString(@"CGVirtualDisplay");
+
+        id descriptor = [[descCls alloc] init];
+        if (!descriptor) return 0;
+
+        ((void (*)(id, SEL, dispatch_queue_t))objc_msgSend)(descriptor, @selector(setQueue:), self.displayQueue);
+        ((void (*)(id, SEL, NSString *))objc_msgSend)(descriptor, @selector(setName:), name ?: @"LanDesk Virtual");
 
         ((void (*)(id, SEL, unsigned int))objc_msgSend)(descriptor, @selector(setMaxPixelsWide:), (unsigned int)pixelW);
         ((void (*)(id, SEL, unsigned int))objc_msgSend)(descriptor, @selector(setMaxPixelsHigh:), (unsigned int)pixelH);
@@ -133,6 +164,8 @@
         self.activeWidth = width;
         self.activeHeight = height;
         self.activeHiDPI = hiDPI;
+        self.activePhysWmm = reqPhysW;
+        self.activePhysHmm = reqPhysH;
 
         // Wait briefly for WindowServer to register the virtual display, then mirror physical displays onto it
         // so the main desktop, Dock, and all open app windows move seamlessly onto the 16:10 canvas.
@@ -186,6 +219,8 @@
         self.activeWidth = 0;
         self.activeHeight = 0;
         self.activeHiDPI = NO;
+        self.activePhysWmm = 0;
+        self.activePhysHmm = 0;
     }
 }
 

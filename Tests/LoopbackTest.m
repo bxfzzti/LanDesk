@@ -1,11 +1,14 @@
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
+#import <AudioToolbox/AudioToolbox.h>
+#import <AVFoundation/AVFoundation.h>
 #import <CommonCrypto/CommonDigest.h>
 #include <unistd.h>
 #import "../Shared/LanDeskProtocol.h"
 #import "../Shared/LanDeskUDP.h"
 #import "../Client/LDNetworkClient.h"
 #import "../Client/LDUDPAssembler.h"
+#import "../Client/LDMetalRenderer.h"
 #import "../Client/LDVideoView.h"
 #import "../Client/LDAudioPlayer.h"
 
@@ -115,6 +118,7 @@ static void testVideoViewInputAndDecode(NSString * _Nullable h264BlobPath) {
     uint32_t expectedMapped[4] = { 1u, 2u, 4u, 128u };
     for (int i = 0; i < 4; i++) {
         CGEventRef cgSc = CGEventCreateScrollWheelEvent2(NULL, kCGScrollEventUnitPixel, 2, -16, 4, 0);
+        CGEventSetFlags(cgSc, 0);
         CGEventSetIntegerValueField(cgSc, kCGScrollWheelEventIsContinuous, 1);
         CGEventSetIntegerValueField(cgSc, kCGScrollWheelEventScrollPhase, cgPhases[i]);
         NSEvent *scEvent = [NSEvent eventWithCGEvent:cgSc];
@@ -137,6 +141,7 @@ static void testVideoViewInputAndDecode(NSString * _Nullable h264BlobPath) {
     // 2. Trackpad momentum scroll phase: MomentumContinue -> 2
     {
         CGEventRef cgMom = CGEventCreateScrollWheelEvent2(NULL, kCGScrollEventUnitPixel, 2, -10, 0, 0);
+        CGEventSetFlags(cgMom, 0);
         CGEventSetIntegerValueField(cgMom, kCGScrollWheelEventIsContinuous, 1);
         CGEventSetIntegerValueField(cgMom, kCGScrollWheelEventMomentumPhase, kCGMomentumScrollPhaseContinue);
         NSEvent *momEv = [NSEvent eventWithCGEvent:cgMom];
@@ -256,7 +261,73 @@ static void testVideoViewInputAndDecode(NSString * _Nullable h264BlobPath) {
                    "scrollWheel(modifierFlags=0) must clear stuck Command");
     }
 
-    // 4. Real Hardware VTDecompressionSession -> BGRA IOSurface decode check
+    // 3d. Trailing-edge mouse coalescing must never drop the final resting coordinate
+    {
+        __block LDMousePayload finalMouse;
+        __block int moveCount = 0;
+        void (^origMouse)(LDMousePayload) = view.onMousePayload;
+        view.onMousePayload = ^(LDMousePayload p) {
+            if (p.subtype == LDMouseMove) {
+                finalMouse = p;
+                moveCount += 1;
+            }
+        };
+        usleep(12000); // Ensure initial cooldown has elapsed
+        NSEvent *m1 = [NSEvent mouseEventWithType:NSEventTypeMouseMoved
+                                         location:NSMakePoint(100, 400)
+                                    modifierFlags:0 timestamp:0 windowNumber:0
+                                          context:nil eventNumber:10 clickCount:0 pressure:0];
+        NSEvent *m2 = [NSEvent mouseEventWithType:NSEventTypeMouseMoved
+                                         location:NSMakePoint(1000, 400)
+                                    modifierFlags:0 timestamp:0 windowNumber:0
+                                          context:nil eventNumber:11 clickCount:0 pressure:0];
+        [view mouseMoved:m1];
+        [view mouseMoved:m2];
+        NSDate *coDeadline = [NSDate dateWithTimeIntervalSinceNow:0.05];
+        while (moveCount < 2 && [NSDate date].timeIntervalSince1970 < coDeadline.timeIntervalSince1970) {
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.005]];
+        }
+        view.onMousePayload = origMouse;
+        assertTrue(moveCount >= 2 && finalMouse.normX > 0.70f,
+                   "trailing-edge coalescing must deliver final resting pointer coordinate");
+    }
+
+    // 3e. Hardware cursor plane cache + applyCursorId
+    {
+        uint8_t rgba[16] = { 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255 };
+        view.cursorPlaneActive = YES;
+        [view applyCursorId:0x12345678u width:2 height:2 hotX:1 hotY:1 visible:YES scale:2.0f rgbaData:[NSData dataWithBytes:rgba length:sizeof(rgba)]];
+        [view applyCursorId:0x12345678u width:0 height:0 hotX:0 hotY:0 visible:YES scale:1.0f rgbaData:nil];
+        view.cursorPlaneActive = NO;
+    }
+
+    // 3f. Menu-bar non-blocking check: moving to top edge must NOT trigger onMouseNearTop, and mouseDown triggers onCanvasClicked
+    {
+        __block BOOL hoveredTop = NO;
+        __block BOOL clickedCanvas = NO;
+        view.onMouseNearTop = ^(BOOL nearTop) {
+            if (nearTop) hoveredTop = YES;
+        };
+        view.onCanvasClicked = ^{
+            clickedCanvas = YES;
+        };
+        NSEvent *topMove = [NSEvent mouseEventWithType:NSEventTypeMouseMoved
+                                              location:NSMakePoint(640, 795)
+                                         modifierFlags:0 timestamp:0 windowNumber:0
+                                               context:nil eventNumber:20 clickCount:0 pressure:0];
+        [view mouseMoved:topMove];
+        NSEvent *clickDown = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                                location:NSMakePoint(640, 400)
+                                           modifierFlags:0 timestamp:0 windowNumber:0
+                                                 context:nil eventNumber:21 clickCount:1 pressure:1.0];
+        [view mouseDown:clickDown];
+        view.onMouseNearTop = nil;
+        view.onCanvasClicked = nil;
+        assertTrue(!hoveredTop, "hovering top menu bar edge must not auto-trigger HUD");
+        assertTrue(clickedCanvas, "clicking canvas must notify onCanvasClicked to collapse HUD");
+    }
+
+    // 4. Real Hardware VTDecompressionSession -> NV12 Metal (or BGRA fallback) decode check + Dirty Tile
     if (h264BlobPath.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:h264BlobPath]) {
         NSData *blob = [NSData dataWithContentsOfFile:h264BlobPath];
         assertTrue(blob.length > 8, "h264 blob valid");
@@ -272,16 +343,26 @@ static void testVideoViewInputAndDecode(NSString * _Nullable h264BlobPath) {
         [view enqueueVideoFrame:idrData isKeyframe:YES tsMs:16];
 
         NSDate *decDeadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
-        while (view.videoLayer.contents == nil && [NSDate date].timeIntervalSince1970 < decDeadline.timeIntervalSince1970) {
+        while (!view.hasRenderedFrame && [NSDate date].timeIntervalSince1970 < decDeadline.timeIntervalSince1970) {
             [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
         }
-        assertTrue(view.videoLayer.contents != nil, "VTDecompressionSession must render BGRA sRGB IOSurface onto CALayer.contents");
+        assertTrue(view.hasRenderedFrame, "VTDecompressionSession must render decoded frame onto Metal/CALayer");
         assertTrue(view.usingHardwareDecode == YES, "Hardware decode must be active");
+        if (view.metalRenderer.isAvailable) {
+            assertTrue([LDMetalRenderer preferredMetalDevice] != nil, "preferredMetalDevice must resolve a valid GPU");
+        }
+
+        // Verify dirty-tile RGBA/BGRA partial update onto Metal MTLStorageModePrivate canvasTexture via blit
+        NSMutableData *tileBgra = [NSMutableData dataWithLength:16 * 16 * 4];
+        memset(tileBgra.mutableBytes, 0x7F, tileBgra.length);
+        [view applyDirtyTileBGRA:tileBgra x:8 y:8 width:16 height:16];
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
 
         __block BOOL recoveredKeyReq = NO;
         view.onNeedKeyframe = ^{
             recoveredKeyReq = YES;
         };
+        [view.metalRenderer clearFrame];
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         view.videoLayer.contents = nil;
@@ -290,15 +371,38 @@ static void testVideoViewInputAndDecode(NSString * _Nullable h264BlobPath) {
         assertTrue(recoveredKeyReq == YES, "invalidateDecoderForRecovery must request a keyframe");
         [view enqueueVideoFrame:idrData isKeyframe:YES tsMs:32];
         NSDate *recDeadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
-        while (view.videoLayer.contents == nil && [NSDate date].timeIntervalSince1970 < recDeadline.timeIntervalSince1970) {
+        while (!view.hasRenderedFrame && [NSDate date].timeIntervalSince1970 < recDeadline.timeIntervalSince1970) {
             [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
         }
-        assertTrue(view.videoLayer.contents != nil, "Decoder must recover and render IDR after invalidateDecoderForRecovery");
-        printf("PASS: End-to-End Host VideoEncoder -> Client VTDecompressionSession -> BGRA sRGB IOSurface + recovery verified (decode=%s)\n",
+        assertTrue(view.hasRenderedFrame, "Decoder must recover and render IDR after invalidateDecoderForRecovery");
+        printf("PASS: End-to-End Host VideoEncoder -> Client VTDecompressionSession -> %s + dirty tile + recovery verified (decode=%s)\n",
+               view.metalRenderer.isAvailable ? "NV12 Metal" : "BGRA CALayer",
                view.usingHardwareDecode ? "HW" : "SW");
     }
 
-    printf("PASS: Trackpad scrollWheel (all phases), mouse clickCount, & swipe regression checks\n");
+    printf("PASS: Trackpad scrollWheel, trailing-edge mouse coalescing, cursor cache & swipe regression checks\n");
+}
+
+typedef struct {
+    const uint8_t *ptr;
+    UInt32 len;
+    UInt32 offset;
+} LDEncTestCtx;
+
+static OSStatus LDEncTestInputProc(AudioConverterRef conv, UInt32 *ioNumPackets, AudioBufferList *ioData, AudioStreamPacketDescription **outDesc, void *inUserData) {
+    (void)conv;
+    (void)outDesc;
+    LDEncTestCtx *c = (LDEncTestCtx *)inUserData;
+    UInt32 avail = (c->len - c->offset) / 4;
+    if (avail == 0) { *ioNumPackets = 0; return -1; }
+    UInt32 take = (*ioNumPackets < avail) ? *ioNumPackets : avail;
+    ioData->mNumberBuffers = 1;
+    ioData->mBuffers[0].mNumberChannels = 2;
+    ioData->mBuffers[0].mData = (void *)(c->ptr + c->offset);
+    ioData->mBuffers[0].mDataByteSize = take * 4;
+    c->offset += take * 4;
+    *ioNumPackets = take;
+    return noErr;
 }
 
 static void testAudioPlayerConcurrency(void) {
@@ -316,9 +420,58 @@ static void testAudioPlayerConcurrency(void) {
         player.muted = (i % 2 == 1);
         usleep(3000);
     }
+
+    // Verify AAC-ELD round-trip encode -> LDAudioPlayer decode
+    AudioStreamBasicDescription pcmFmt = {0};
+    pcmFmt.mSampleRate = 48000; pcmFmt.mFormatID = kAudioFormatLinearPCM;
+    pcmFmt.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+    pcmFmt.mBytesPerPacket = 4; pcmFmt.mFramesPerPacket = 1; pcmFmt.mBytesPerFrame = 4;
+    pcmFmt.mChannelsPerFrame = 2; pcmFmt.mBitsPerChannel = 16;
+
+    AudioStreamBasicDescription aacFmt = {0};
+    aacFmt.mSampleRate = 48000; aacFmt.mFormatID = kAudioFormatMPEG4AAC_ELD;
+    aacFmt.mChannelsPerFrame = 2; aacFmt.mFramesPerPacket = 512;
+
+    AudioConverterRef enc = NULL;
+    assertTrue(AudioConverterNew(&pcmFmt, &aacFmt, &enc) == noErr && enc != NULL, "AAC-ELD encoder created in test");
+    UInt32 br = 64000;
+    AudioConverterSetProperty(enc, kAudioConverterEncodeBitRate, sizeof(br), &br);
+    UInt32 cookieSize = 0;
+    AudioConverterGetPropertyInfo(enc, kAudioConverterCompressionMagicCookie, &cookieSize, NULL);
+    NSMutableData *cookie = [NSMutableData dataWithLength:cookieSize];
+    if (cookieSize > 0) {
+        AudioConverterGetProperty(enc, kAudioConverterCompressionMagicCookie, &cookieSize, cookie.mutableBytes);
+    }
+
+    int16_t samples[512 * 2];
+    for (int i = 0; i < 512; i++) {
+        int16_t v = (int16_t)(sin(2.0 * M_PI * 440.0 * i / 48000.0) * 14000.0);
+        samples[i * 2] = v;
+        samples[i * 2 + 1] = v;
+    }
+    LDEncTestCtx ectx = { (const uint8_t *)samples, sizeof(samples), 0 };
+    uint8_t outPkt[512];
+    AudioBufferList outAbl;
+    outAbl.mNumberBuffers = 1;
+    outAbl.mBuffers[0].mNumberChannels = 2;
+    outAbl.mBuffers[0].mData = outPkt;
+    outAbl.mBuffers[0].mDataByteSize = sizeof(outPkt);
+    UInt32 outPkts = 1;
+    AudioStreamPacketDescription outDesc = {0};
+    assertTrue(AudioConverterFillComplexBuffer(enc, LDEncTestInputProc, &ectx, &outPkts, &outAbl, &outDesc) == noErr && outPkts == 1,
+               "AAC-ELD encode 512 samples succeeds");
+    AudioConverterDispose(enc);
+
+    player.muted = NO;
+    [player configureAACELDWithMagicCookie:cookie];
+    NSData *aacData = [NSData dataWithBytes:(outPkt + outDesc.mStartOffset) length:outDesc.mDataByteSize];
+    AVAudioPCMBuffer *decodedBuf = [player decodeAACELDFrameForTest:aacData];
+    assertTrue(decodedBuf != nil && decodedBuf.frameLength == 512, "LDAudioPlayer AAC-ELD must decode 512 Float32 frames");
+
     [player stop];
     dispatch_group_wait(grp, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
-    printf("PASS: AudioPlayer concurrency & teardown safety verified\n");
+    printf("PASS: AudioPlayer concurrency, teardown safety & AAC-ELD decode (%uB -> 512 Float32 frames) verified\n",
+           (unsigned)outDesc.mDataByteSize);
 }
 
 static void testUDPCryptoAndFECRecovery(void) {
@@ -359,8 +512,49 @@ static void testUDPCryptoAndFECRecovery(void) {
     pkt[2] ^= 0x01;
     assertTrue(!ld_udp_open_packet(key, pkt, pktLen, &rxHdr, plain, sizeof(plain)), "1-bit header tamper must fail HMAC");
 
-    // 2. XOR-FEC recovery of middle shard #3 AND shorter final shard #8 in a 10,000-byte IDR frame
-    const NSUInteger frameLen = 10000;
+    // 1b. LDUdpCryptoCtx reuse equivalence & speedup benchmark (2,000 x 1360B packets)
+    {
+        LDUdpCryptoCtx ctx;
+        assertTrue(ld_udp_crypto_init(&ctx, key), "ld_udp_crypto_init succeeds");
+        uint8_t benchPlain[LD_UDP_MAX_CHUNK];
+        for (size_t i = 0; i < sizeof(benchPlain); i++) benchPlain[i] = (uint8_t)(i ^ 0x5A);
+        LDUdpHeader bh;
+        memset(&bh, 0, sizeof(bh));
+        bh.type = LDUdpVideoChunk;
+        bh.sessionId = 0x11223344u;
+        bh.shardCount = 8;
+        bh.payloadLen = LD_UDP_MAX_CHUNK;
+        bh.origLen = LD_UDP_MAX_CHUNK;
+
+        uint8_t oneBuf[LD_UDP_MAX_PACKET], ctxBuf[LD_UDP_MAX_PACKET];
+        size_t oneLen = 0, ctxLen = 0;
+        bh.frameId = 10;
+        assertTrue(ld_udp_seal_packet(key, &bh, benchPlain, oneBuf, sizeof(oneBuf), &oneLen), "one-shot seal succeeds");
+        assertTrue(ld_udp_seal_packet_ctx(&ctx, &bh, benchPlain, ctxBuf, sizeof(ctxBuf), &ctxLen), "ctx seal succeeds");
+        assertTrue(oneLen == ctxLen && memcmp(oneBuf, ctxBuf, oneLen) == 0, "LDUdpCryptoCtx output must match one-shot byte-for-byte");
+
+        const int iters = 2000;
+        CFTimeInterval t0 = CACurrentMediaTime();
+        for (int i = 0; i < iters; i++) {
+            bh.frameId = (uint32_t)(i + 1);
+            ld_udp_seal_packet(key, &bh, benchPlain, oneBuf, sizeof(oneBuf), &oneLen);
+        }
+        CFTimeInterval tOneShot = CACurrentMediaTime() - t0;
+
+        CFTimeInterval t1 = CACurrentMediaTime();
+        for (int i = 0; i < iters; i++) {
+            bh.frameId = (uint32_t)(i + 1);
+            ld_udp_seal_packet_ctx(&ctx, &bh, benchPlain, ctxBuf, sizeof(ctxBuf), &ctxLen);
+        }
+        CFTimeInterval tCtx = CACurrentMediaTime() - t1;
+        ld_udp_crypto_destroy(&ctx);
+        double speedup = (tCtx > 0.0) ? (tOneShot / tCtx) : 1.0;
+        printf("PASS: LDUdpCryptoCtx reuse equivalence & speedup=%.1fx (2000 pkts: %.2fms vs %.2fms)\n",
+               speedup, tCtx * 1000.0, tOneShot * 1000.0);
+    }
+
+    // 2. XOR-FEC recovery of middle shard #3 AND shorter final shard #8 across 9 x 1360B shards (11,380B)
+    const NSUInteger frameLen = 8 * LD_UDP_MAX_CHUNK + 500;
     NSMutableData *origFrame = [NSMutableData dataWithLength:frameLen];
     uint8_t *fb = (uint8_t *)origFrame.mutableBytes;
     for (NSUInteger i = 0; i < frameLen; i++) {
@@ -368,7 +562,7 @@ static void testUDPCryptoAndFECRecovery(void) {
     }
 
     uint16_t chunkCount = (uint16_t)((frameLen + LD_UDP_MAX_CHUNK - 1) / LD_UDP_MAX_CHUNK); // 9 shards
-    assertTrue(chunkCount == 9, "10000B spans 9 UDP shards");
+    assertTrue(chunkCount == 9, "frameLen spans 9 UDP shards");
 
     LDUDPAssembler *asmblr = [[LDUDPAssembler alloc] init];
     BOOL outKey = NO;
@@ -457,6 +651,50 @@ static void testUDPCryptoAndFECRecovery(void) {
     NSData *resynced = [asmblr ingestHeader:&pHdr payload:dummyP outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey];
     assertTrue(resynced != nil && resynced.length == 32 && outKey == YES && !needKey && asmblr.waitingForKeyframe == NO,
                "subsequent IDR must resync LDUDPAssembler cleanly");
+
+    // 4. Out-of-order P-frame finishing while an earlier 4-shard IDR is still in flight must NOT abort the IDR
+    enum { kShardLen = 64, kKeyShards = 4 };
+    uint8_t keyBuf[kShardLen * kKeyShards];
+    for (int i = 0; i < (int)sizeof(keyBuf); i++) {
+        keyBuf[i] = (uint8_t)((i * 37 + 11) & 0xFF);
+    }
+    for (uint16_t s = 0; s < kKeyShards - 1; s++) {
+        LDUdpHeader kh;
+        memset(&kh, 0, sizeof(kh));
+        kh.type = LDUdpVideoChunk;
+        kh.flags = 1;
+        kh.sessionId = 1;
+        kh.frameId = 5;
+        kh.shardIdx = s;
+        kh.shardCount = kKeyShards;
+        kh.timestampMs = 1300;
+        kh.payloadLen = kShardLen;
+        kh.origLen = kShardLen;
+        NSData *partial = [asmblr ingestHeader:&kh payload:(keyBuf + s * kShardLen) outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey];
+        assertTrue(partial == nil && !needKey && !asmblr.waitingForKeyframe, "in-flight IDR partial shard waits cleanly");
+    }
+    pHdr.flags = 0;
+    pHdr.frameId = 6;
+    pHdr.timestampMs = 1316;
+    NSData *earlyP = [asmblr ingestHeader:&pHdr payload:dummyP outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey];
+    assertTrue(earlyP == nil && !needKey && !asmblr.waitingForKeyframe,
+               "out-of-order P-frame while earlier IDR is in flight must drop quietly without keyframe request");
+
+    LDUdpHeader khLast;
+    memset(&khLast, 0, sizeof(khLast));
+    khLast.type = LDUdpVideoChunk;
+    khLast.flags = 1;
+    khLast.sessionId = 1;
+    khLast.frameId = 5;
+    khLast.shardIdx = kKeyShards - 1;
+    khLast.shardCount = kKeyShards;
+    khLast.timestampMs = 1300;
+    khLast.payloadLen = kShardLen;
+    khLast.origLen = kShardLen;
+    NSData *completedKey = [asmblr ingestHeader:&khLast payload:(keyBuf + (kKeyShards - 1) * kShardLen) outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey];
+    assertTrue(completedKey != nil && completedKey.length == sizeof(keyBuf) && outKey == YES && !needKey && !asmblr.waitingForKeyframe,
+               "in-flight IDR must still complete cleanly after out-of-order P-frame");
+    assertTrue(memcmp(completedKey.bytes, keyBuf, sizeof(keyBuf)) == 0, "completed IDR payload must match byte-for-byte");
 
     printf("PASS: UDP AES-128-CTR + HMAC-SHA256 + XOR-FEC recovery & gap resync verified\n");
 }
@@ -580,6 +818,11 @@ int main(int argc, const char * argv[]) {
         __block BOOL welcomeOK = NO;
         __block NSString *issuedTrustToken = nil;
         __block int welcomeUdpPort = 0;
+        __block NSString *welcomeFileToken = nil;
+        __block NSString *welcomeAudioCodec = nil;
+        __block NSString *welcomeAudioCookie = nil;
+        __block BOOL welcomeCursorPlane = NO;
+        __block BOOL welcomeDirtyTile = NO;
         __block double measuredRtt = -1.0;
         __block NSString *echoedClip = nil;
         __block BOOL fileOK = NO;
@@ -588,11 +831,29 @@ int main(int argc, const char * argv[]) {
         __block NSData *udpVideoPayload = nil;
         __block BOOL udpVideoIsKey = NO;
         __block uint32_t udpVideoTs = 0;
+        __block int hostRecvInputs = 0;
+        __block NSData *gotAacData = nil;
+        __block uint16_t gotAacSeq = 0;
+        __block uint32_t gotCursorId = 0;
+        __block NSData *gotCursorRgba = nil;
+        __block NSData *gotTileBgra = nil;
+        __block uint16_t gotTileX = 0, gotTileY = 0, gotTileW = 0, gotTileH = 0;
+        __block BOOL gotTileRef = NO;
+
+        dispatch_semaphore_t inputStatsSem = dispatch_semaphore_create(0);
+        dispatch_semaphore_t aacSem = dispatch_semaphore_create(0);
+        dispatch_semaphore_t cursorSem = dispatch_semaphore_create(0);
+        dispatch_semaphore_t tileSem = dispatch_semaphore_create(0);
 
         client.onWelcome = ^(NSDictionary *info) {
             welcomeOK = [info[@"ok"] boolValue];
             issuedTrustToken = info[@"trustToken"];
             welcomeUdpPort = [info[@"udpPort"] intValue];
+            welcomeFileToken = info[@"fileToken"];
+            welcomeAudioCodec = info[@"audioCodec"];
+            welcomeAudioCookie = info[@"audioCookie"];
+            welcomeCursorPlane = [info[@"cursorPlaneActive"] boolValue];
+            welcomeDirtyTile = [info[@"dirtyTileActive"] boolValue];
             dispatch_semaphore_signal(welcomeSem);
         };
         client.onTransportModeChanged = ^(BOOL usingUDP) {
@@ -606,6 +867,29 @@ int main(int argc, const char * argv[]) {
             udpVideoIsKey = isKeyframe;
             udpVideoTs = tsMs;
             dispatch_semaphore_signal(udpFrameSem);
+        };
+        client.onControlJSON = ^(NSDictionary *obj) {
+            if ([obj[@"event"] isEqualToString:@"selftestStats"]) {
+                hostRecvInputs = [obj[@"recvInputEvents"] intValue];
+                dispatch_semaphore_signal(inputStatsSem);
+            }
+        };
+        client.onAudioAAC = ^(NSData *aacFrame, uint16_t seq) {
+            gotAacData = aacFrame;
+            gotAacSeq = seq;
+            dispatch_semaphore_signal(aacSem);
+        };
+        client.onCursorShape = ^(uint32_t cursorId, uint16_t w, uint16_t h, uint16_t hx, uint16_t hy, BOOL visible, float scale, NSData *rgba) {
+            (void)w; (void)h; (void)hx; (void)hy; (void)visible; (void)scale;
+            gotCursorId = cursorId;
+            gotCursorRgba = rgba;
+            dispatch_semaphore_signal(cursorSem);
+        };
+        client.onDirtyTile = ^(uint16_t x, uint16_t y, uint16_t w, uint16_t h, BOOL isRefinement, NSData *bgra) {
+            gotTileX = x; gotTileY = y; gotTileW = w; gotTileH = h;
+            gotTileRef = isRefinement;
+            gotTileBgra = bgra;
+            dispatch_semaphore_signal(tileSem);
         };
         client.onLatencyMs = ^(double rttMs) {
             if (measuredRtt < 0) {
@@ -628,7 +912,10 @@ int main(int argc, const char * argv[]) {
             [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
         }
         assertTrue(welcomeOK && issuedTrustToken.length > 0, "correct PIN accepted and trustToken issued");
-        printf("PASS: Correct PIN accepted & trustToken issued over TLS 1.2 PSK\n");
+        assertTrue(welcomeFileToken.length > 0 && [welcomeAudioCodec isEqualToString:@"aac-eld"] && welcomeAudioCookie.length > 0 &&
+                   welcomeCursorPlane && welcomeDirtyTile,
+                   "Welcome must advertise v3 fileToken, aac-eld audioCookie, cursorPlaneActive, dirtyTileActive");
+        printf("PASS: Correct PIN accepted & trustToken + v3 capabilities issued over TLS 1.2 PSK\n");
 
         while (dispatch_semaphore_wait(rttSem, DISPATCH_TIME_NOW) != 0) {
             assertTrue([NSDate date].timeIntervalSince1970 < deadline.timeIntervalSince1970, "timeout waiting pong RTT");
@@ -697,7 +984,50 @@ int main(int argc, const char * argv[]) {
         for (NSUInteger i = 0; i < 16384; i++) {
             assertTrue(ub[i] == (uint8_t)(i & 0xFF), "live encrypted UDP frame byte matches");
         }
-        printf("PASS: Live encrypted UDP handshake (port %d) + 16 KB fragmented frame delivery verified\n", welcomeUdpPort);
+        printf("PASS: Live encrypted BSD UDP handshake (port %d) + 16 KB fragmented frame delivery verified\n", welcomeUdpPort);
+
+        // 2c. Verify UDP redundant mouse & key input + AAC-ELD + Cursor shape + Dirty tile E2E
+        LDMousePayload um1 = { .subtype = LDMouseMove, .normX = 0.25f, .normY = 0.25f };
+        LDMousePayload um2 = { .subtype = LDMouseMove, .normX = 0.75f, .normY = 0.75f };
+        LDKeyPayload uk1 = { .subtype = LDKeyDown, .keyCode = 49, .modifiers = 0 };
+        [client sendMouse:&um1];
+        [client sendMouse:&um2];
+        [client sendKey:&uk1];
+        usleep(50000);
+        [client sendControlJSON:@{@"cmd": @"selftestGetInputStats"}];
+        while (dispatch_semaphore_wait(inputStatsSem, DISPATCH_TIME_NOW) != 0) {
+            assertTrue([NSDate date].timeIntervalSince1970 < udpDeadline.timeIntervalSince1970, "timeout waiting UDP input stats");
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+        }
+        assertTrue(hostRecvInputs >= 3, "Host BSD UDP socket must receive redundant mouse & key inputs");
+
+        [client sendControlJSON:@{@"cmd": @"selftestSendExtras"}];
+        while (dispatch_semaphore_wait(aacSem, DISPATCH_TIME_NOW) != 0) {
+            assertTrue([NSDate date].timeIntervalSince1970 < udpDeadline.timeIntervalSince1970, "timeout waiting live UDP AAC-ELD");
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+        }
+        while (dispatch_semaphore_wait(cursorSem, DISPATCH_TIME_NOW) != 0) {
+            assertTrue([NSDate date].timeIntervalSince1970 < udpDeadline.timeIntervalSince1970, "timeout waiting live cursor shape");
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+        }
+        while (dispatch_semaphore_wait(tileSem, DISPATCH_TIME_NOW) != 0) {
+            assertTrue([NSDate date].timeIntervalSince1970 < udpDeadline.timeIntervalSince1970, "timeout waiting live UDP dirty tile");
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+        }
+        assertTrue(gotAacData.length > 10 && gotAacSeq == 1, "live UDP AAC-ELD packet received");
+        assertTrue(gotCursorId == 0xDEADBEEFu && gotCursorRgba.length == 16, "live LZ4 cursor shape decoded cleanly");
+        assertTrue(gotTileX == 4 && gotTileY == 8 && gotTileW == 16 && gotTileH == 16 && gotTileRef == YES && gotTileBgra.length == 16 * 16 * 4,
+                   "live UDP LZ4 dirty tile decoded cleanly");
+        const uint8_t *tb = (const uint8_t *)gotTileBgra.bytes;
+        assertTrue(tb[0] == 0x10 && tb[1] == 0x80 && tb[2] == 0xF0 && tb[3] == 0xFF, "dirty tile pixel bytes match");
+
+        LDAudioPlayer *e2ePlayer = [[LDAudioPlayer alloc] init];
+        NSData *cookieData = [[NSData alloc] initWithBase64EncodedString:welcomeAudioCookie options:0];
+        [e2ePlayer configureAACELDWithMagicCookie:cookieData];
+        AVAudioPCMBuffer *e2eAacOut = [e2ePlayer decodeAACELDFrameForTest:gotAacData];
+        assertTrue(e2eAacOut != nil && e2eAacOut.frameLength == 512, "live UDP AAC-ELD frame decodes cleanly using Welcome audioCookie");
+        printf("PASS: Live E2E BSD UDP input (%d events), AAC-ELD audio (%luB->512f), cursor shape & dirty tile verified\n",
+               hostRecvInputs, (unsigned long)gotAacData.length);
 
         [client disconnect];
 

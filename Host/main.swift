@@ -237,6 +237,157 @@ private func runHostComponentSelfTests(h264OutPath: String) -> Int32 {
     let lockState = HostServer.currentSessionLockState()
     print("PASS: Host ScreenCaptureManager adaptive VFR, static IDR re-encode & session state (\(lockState)) verified")
 
+    // 1d-2. Verify universal Mac VirtualDisplay aspect & HiDPI geometry matrix
+    let g11 = HostServer.computeVirtualDisplayGeometry(clientW: 1366, clientH: 768, clientScale: 1.0, userMaxW: 0)
+    assertHost(g11.width == 1366 && g11.height == 768 && !g11.hiDPI, "11\" MBA 1366x768 @ 1x")
+    let g13 = HostServer.computeVirtualDisplayGeometry(clientW: 1440, clientH: 900, clientScale: 1.0, userMaxW: 0)
+    assertHost(g13.width == 1440 && g13.height == 900 && !g13.hiDPI, "13\" MBA 1440x900 @ 1x")
+    let g27 = HostServer.computeVirtualDisplayGeometry(clientW: 2560, clientH: 1440, clientScale: 1.0, userMaxW: 0)
+    assertHost(g27.width == 2560 && g27.height == 1440 && !g27.hiDPI, "27\" iMac 2560x1440 @ 1x must stay LoDPI")
+    let gPro = HostServer.computeVirtualDisplayGeometry(clientW: 2560, clientH: 1600, clientScale: 2.0, userMaxW: 0)
+    assertHost(gPro.width == 2560 && gPro.height == 1600 && gPro.hiDPI, "13\" rMBP 2560x1600 @ 2x")
+    let g5k = HostServer.computeVirtualDisplayGeometry(clientW: 5120, clientH: 2880, clientScale: 2.0, userMaxW: 0)
+    assertHost(g5k.width == 3840 && g5k.height == 2160 && g5k.hiDPI, "27\" 5K iMac 5120x2880 -> 3840x2160 HiDPI")
+    let gUw = HostServer.computeVirtualDisplayGeometry(clientW: 3440, clientH: 1440, clientScale: 1.0, userMaxW: 0)
+    assertHost(gUw.width == 3440 && gUw.height == 1440 && !gUw.hiDPI, "Ultrawide 3440x1440 @ 1x")
+    let gCool = HostServer.computeVirtualDisplayGeometry(clientW: 2560, clientH: 1600, clientScale: 2.0, userMaxW: 1920)
+    assertHost(gCool.width == 1920 && gCool.height == 1200 && !gCool.hiDPI, "CoolMode 1920 cap on 2560x1600 @ 2x -> 1920x1200 LoDPI")
+    let gProScaled = HostServer.computeVirtualDisplayGeometry(clientW: 2880, clientH: 1800, clientScale: 2.0, userMaxW: 0)
+    assertHost(gProScaled.width == 2880 && gProScaled.height == 1800 && gProScaled.hiDPI, "13\" rMBP scaled 1440x900 @ 2x -> 2880x1800 HiDPI")
+    let gUp2880 = HostServer.computeVirtualDisplayGeometry(clientW: 2560, clientH: 1600, clientScale: 2.0, userMaxW: 2880)
+    assertHost(gUp2880.width == 2880 && gUp2880.height == 1800 && gUp2880.hiDPI, "Manual 2880p on 2560x1600 @ 2x -> 2880x1800 HiDPI")
+    let gUp4k = HostServer.computeVirtualDisplayGeometry(clientW: 2560, clientH: 1600, clientScale: 2.0, userMaxW: 3840)
+    assertHost(gUp4k.width == 3840 && gUp4k.height == 2400 && gUp4k.hiDPI, "Manual 4K on 2560x1600 @ 2x -> 3840x2400 HiDPI")
+    print("PASS: Host Universal VirtualDisplay geometry matrix (1366x768, 1440x900, 2560x1440@1x, 2880x1800, 5K->4K, Ultrawide) verified")
+
+    // 1e. Verify HEVC + H.264 encode in both sRGB and native ITU_R_709_2 (Metal) TransferFunction modes
+    do {
+        for codec in [VideoCodecMode.hevc, VideoCodecMode.h264] {
+            for matchNativeTF in [false, true] {
+                let bEnc = VideoEncoder()
+                let bLock = NSLock()
+                let bSem = DispatchSemaphore(value: 0)
+                var bCfg: Data?
+                var bIdrBytes = 0
+                bEnc.onConfig = { cfg in
+                    bLock.lock(); bCfg = cfg; bLock.unlock()
+                }
+                bEnc.onFrame = { data, isKey, _ in
+                    bLock.lock()
+                    if isKey && bIdrBytes == 0 { bIdrBytes = data.count }
+                    let done = (bCfg != nil && bIdrBytes > 100)
+                    bLock.unlock()
+                    if done { bSem.signal() }
+                }
+                bEnc.configure(width: 1280, height: 800, fps: 60, bitrateMbps: 15, codec: codec, matchNativeTransferFunction: matchNativeTF)
+                var bgraPb: CVPixelBuffer?
+                let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
+                let cst = CVPixelBufferCreate(kCFAllocatorDefault, 1280, 800, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &bgraPb)
+                assertHost(cst == kCVReturnSuccess && bgraPb != nil, "create 1280x800 32BGRA CVPixelBuffer")
+                if let px = bgraPb {
+                    CVPixelBufferLockBaseAddress(px, [])
+                    if let ptr = CVPixelBufferGetBaseAddress(px) {
+                        memset(ptr, 0x55, CVPixelBufferGetBytesPerRow(px) * 800)
+                    }
+                    CVPixelBufferUnlockBaseAddress(px, [])
+                    bEnc.encode(pixelBuffer: px, pts: CMTime(value: 0, timescale: 60), timestampMs: 0)
+                }
+                _ = bSem.wait(timeout: .now() + 3.0)
+                bEnc.invalidate()
+                bLock.lock()
+                let cfg = bCfg
+                let idrSz = bIdrBytes
+                bLock.unlock()
+                assertHost(cfg != nil && cfg!.count >= 10 && idrSz > 100, "32BGRA -> \(codec.rawValue) (native709=\(matchNativeTF)) encode must emit config + IDR")
+                if codec == .hevc {
+                    assertHost(cfg!.first == 0x02, "HEVC config must carry 0x02 tag byte")
+                }
+            }
+        }
+        print("PASS: Host VideoEncoder HEVC + H.264 (sRGB & ITU_R_709_2) hardware encode verified")
+    }
+
+    // 1f. Verify AudioEncoder AAC-ELD 64kbps compression
+    do {
+        let aEnc = AudioEncoder()
+        assertHost(aEnc.magicCookie.count >= 20, "AudioEncoder AAC-ELD must provide magicCookie")
+        var pcm = Data(count: 2048)
+        pcm.withUnsafeMutableBytes { raw in
+            if let ptr = raw.bindMemory(to: Int16.self).baseAddress {
+                for i in 0..<512 {
+                    let s = Int16(sin(Double(i) * 0.08) * 14000.0)
+                    ptr[i * 2] = s
+                    ptr[i * 2 + 1] = s
+                }
+            }
+        }
+        let encoded = aEnc.encodeSyncForTest(pcm: pcm)
+        assertHost(encoded != nil && encoded!.count >= 20 && encoded!.count < 300, "AAC-ELD must compress 2048B PCM into ~40..250B packet")
+        print("PASS: Host AudioEncoder AAC-ELD verified (cookie=\(aEnc.magicCookie.count)B, 2048B -> \(encoded!.count)B)")
+    }
+
+    // 1g. Verify DirtyTileEncoder micro-tile fast path (<=3% area), >=6x text compression gate, and idle refinement pass
+    do {
+        let dEnc = DirtyTileEncoder()
+        dEnc.idleDelayMs = 150
+        dEnc.minCooldownSec = 0.0
+        var tilePb: CVPixelBuffer?
+        let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
+        let st = CVPixelBufferCreate(kCFAllocatorDefault, 1280, 800, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &tilePb)
+        assertHost(st == kCVReturnSuccess && tilePb != nil, "create dirty-tile test CVPixelBuffer")
+        if let px = tilePb {
+            CVPixelBufferLockBaseAddress(px, [])
+            if let base = CVPixelBufferGetBaseAddress(px) {
+                memset(base, 0x33, CVPixelBufferGetBytesPerRow(px) * 800)
+            }
+            CVPixelBufferUnlockBaseAddress(px, [])
+
+            let small = dEnc.tryEncodeMicroTile(pixelBuffer: px, dirtyRects: [CGRect(x: 20, y: 40, width: 64, height: 64)], screenW: 1280, screenH: 800)
+            assertHost(small != nil && small!.count > Int(LD_DIRTY_TILE_HEADER_SIZE) && small!.count < 2048, "64x64 micro-tile must LZ4 compress cleanly")
+
+            let large = dEnc.tryEncodeMicroTile(pixelBuffer: px, dirtyRects: [CGRect(x: 0, y: 0, width: 640, height: 400)], screenW: 1280, screenH: 800)
+            assertHost(large == nil, ">3% dirty area must bypass micro-tile to VideoEncoder")
+
+            let refSem = DispatchSemaphore(value: 0)
+            var gotRef = false
+            dEnc.onRefinementTileReady = { pkt in
+                if pkt.count > Int(LD_DIRTY_TILE_HEADER_SIZE) {
+                    var th = LDDirtyTileHeader()
+                    let ok = pkt.withUnsafeBytes { raw -> Bool in
+                        guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
+                        return ld_read_dirty_tile_header(ptr, pkt.count, &th)
+                    }
+                    if ok && (th.flags & 1) != 0 {
+                        gotRef = true
+                        refSem.signal()
+                    }
+                }
+            }
+            dEnc.recordVideoFrame(pixelBuffer: px, dirtyRects: [CGRect(x: 100, y: 100, width: 200, height: 120)])
+            assertHost(refSem.wait(timeout: .now() + 2.0) == .success && gotRef, "idle 4:4:4 refinement tile must emit")
+
+            // Verify uncompressible noisy/photographic pixels are rejected by >=6x text gate
+            CVPixelBufferLockBaseAddress(px, [])
+            if let base = CVPixelBufferGetBaseAddress(px) {
+                let stride = CVPixelBufferGetBytesPerRow(px)
+                let ptr = base.assumingMemoryBound(to: UInt8.self)
+                for row in 0..<80 {
+                    for col in 0..<80 {
+                        let off = row * stride + col * 4
+                        ptr[off + 0] = UInt8((row * 73 &+ col * 139) & 0xFF)
+                        ptr[off + 1] = UInt8((row * 197 &+ col * 41) & 0xFF)
+                        ptr[off + 2] = UInt8((row * 53 &+ col * 211) & 0xFF)
+                        ptr[off + 3] = 0xFF
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(px, [])
+            let noisy = dEnc.tryEncodeMicroTile(pixelBuffer: px, dirtyRects: [CGRect(x: 0, y: 0, width: 80, height: 80)], screenW: 1280, screenH: 800)
+            assertHost(noisy == nil, "incompressible photo noise must be rejected by text-only LZ4 gate")
+        }
+        print("PASS: Host DirtyTileEncoder micro-tile, >=6x text gate & on-demand 4:4:4 refinement verified")
+    }
+
     // 2. Real InputInjector Modifier Non-Stick Verification (dryRun avoids posting Cmd+= into active apps)
     let injector = InputInjector()
     injector.dryRun = true
@@ -305,8 +456,97 @@ private func runHostComponentSelfTests(h264OutPath: String) -> Int32 {
     return 0
 }
 
+private func runRealMachineBenchmark() async -> Int32 {
+    let cap = ScreenCaptureManager()
+    let enc = VideoEncoder()
+    let tileEnc = DirtyTileEncoder()
+    tileEnc.idleDelayMs = 650
+    tileEnc.minCooldownSec = 2.0
+
+    let cases: [(codec: VideoCodecMode, match709: Bool, label: String)] = [
+        (.h264, false, "H264+sRGB"),
+        (.h264, true, "H264+709 "),
+        (.hevc, true, "HEVC+709 ")
+    ]
+    for item in cases {
+        do {
+            let dims = try await cap.start(displayID: CGMainDisplayID(), fps: 60, maxWidth: 2560, audioEnabled: false, showCursor: false, preferBGRA: false)
+            let statsLock = NSLock()
+            var capFrames = 0
+            var encFrames = 0
+            var keyFrames = 0
+            var totalBytes = 0
+
+            enc.configure(width: dims.width, height: dims.height, fps: 60, bitrateMbps: 25, codec: item.codec, matchNativeTransferFunction: item.match709)
+            enc.onFrame = { data, isKey, _ in
+                statsLock.lock()
+                encFrames += 1
+                if isKey { keyFrames += 1 }
+                totalBytes += data.count
+                statsLock.unlock()
+            }
+            cap.onVideoFrame = { pb, pts, tsMs, _ in
+                statsLock.lock()
+                capFrames += 1
+                statsLock.unlock()
+                cap.noteUserInput()
+                enc.encode(pixelBuffer: pb, pts: pts, timestampMs: tsMs)
+            }
+
+            var r0 = rusage()
+            getrusage(RUSAGE_SELF, &r0)
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            try await Task.sleep(nanoseconds: 2_500_000_000)
+            await cap.stop()
+            enc.invalidate()
+            let t1 = DispatchTime.now().uptimeNanoseconds
+            var r1 = rusage()
+            getrusage(RUSAGE_SELF, &r1)
+
+            let wallSec = Double(t1 &- t0) / 1_000_000_000.0
+            let uSec = Double(r1.ru_utime.tv_sec - r0.ru_utime.tv_sec) + Double(r1.ru_utime.tv_usec - r0.ru_utime.tv_usec) / 1e6
+            let sSec = Double(r1.ru_stime.tv_sec - r0.ru_stime.tv_sec) + Double(r1.ru_stime.tv_usec - r0.ru_stime.tv_usec) / 1e6
+            let cpuPct = ((uSec + sSec) / max(0.01, wallSec)) * 100.0
+            let mbps = (Double(totalBytes) * 8.0) / (wallSec * 1_000_000.0)
+            print(String(format: "BENCHMARK [%@] %dx%d 420v: cap=%d enc=%d idr=%d avgMbps=%.2f cpu=%.1f%%",
+                         item.label, dims.width, dims.height, capFrames, encFrames, keyFrames, mbps, cpuPct))
+        } catch {
+            fputs("BENCHMARK ERROR (\(item.label)): \(error.localizedDescription)\n", stderr)
+            return 1
+        }
+    }
+
+    // Verify SCScreenshotManager one-shot 32BGRA 4:4:4 grab speed
+    do {
+        _ = try await cap.start(displayID: CGMainDisplayID(), fps: 60, maxWidth: 2560, audioEnabled: false, showCursor: false, preferBGRA: false)
+        let tStart = DispatchTime.now().uptimeNanoseconds
+        let pb: CVPixelBuffer? = await withCheckedContinuation { cont in
+            cap.captureOneShotBGRA { buf in
+                cont.resume(returning: buf)
+            }
+        }
+        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- tStart) / 1_000_000.0
+        await cap.stop()
+        if let px = pb {
+            print(String(format: "BENCHMARK [SCScreenshotManager 32BGRA]: %dx%d fetched in %.2f ms",
+                         CVPixelBufferGetWidth(px), CVPixelBufferGetHeight(px), elapsedMs))
+        } else {
+            fputs("BENCHMARK WARN: SCScreenshotManager returned nil (missing screen permission?)\n", stderr)
+        }
+    } catch {
+        fputs("BENCHMARK ERROR (oneShot): \(error.localizedDescription)\n", stderr)
+    }
+    return 0
+}
+
 let args = CommandLine.arguments
-if args.contains("--selftest-components") {
+if args.contains("--benchmark-real") {
+    Task {
+        let code = await runRealMachineBenchmark()
+        exit(code)
+    }
+    RunLoop.main.run()
+} else if args.contains("--selftest-components") {
     var outPath = ""
     if let idx = args.firstIndex(of: "--h264-out"), idx + 1 < args.count {
         outPath = args[idx + 1]

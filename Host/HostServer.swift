@@ -5,6 +5,7 @@ import CoreGraphics
 import ApplicationServices
 import IOKit.pwr_mgt
 import Carbon.HIToolbox
+import Compression
 
 final class HostServer: @unchecked Sendable {
     enum ApprovalDecision {
@@ -13,7 +14,7 @@ final class HostServer: @unchecked Sendable {
         case deny
     }
 
-    struct StatusSnapshot {
+    struct StatusSnapshot: Equatable {
         var listening: Bool = false
         var actualPort: UInt16 = 0
         var clientName: String? = nil
@@ -25,26 +26,57 @@ final class HostServer: @unchecked Sendable {
 
     private let config = HostConfig.shared
     private let networkQueue = DispatchQueue(label: "com.landesk.server.net")
-    private let udpQueue = DispatchQueue(label: "com.landesk.server.udp", qos: .userInitiated)
+    private let inputQueue = DispatchQueue(label: "com.landesk.server.input", qos: .userInteractive)
+    private let udpSocket = HostUDPSocket()
     private var listener: NWListener?
-    private var udpListener: NWListener?
     private var actualUdpPort: UInt16 = 0
     private var udpSessionId: UInt32 = 0
     private var udpKey: Data = Data()
-    private var activeUdpConn: NWConnection?
     private var udpTransportActive: Bool = false
-    private var udpFrameSeq: UInt32 = 0
     private var lastVideoConfigData: Data?
     private let udpStateLock = NSLock()
     private var pendingSessions: [ObjectIdentifier: ClientSession] = [:]
-    private var activeSession: ClientSession?
+    private var fileSessions: [ObjectIdentifier: ClientSession] = [:]
+    private let sessionLock = NSLock()
+    private var _activeSession: ClientSession?
+    private var activeSession: ClientSession? {
+        get {
+            sessionLock.lock()
+            let s = _activeSession
+            sessionLock.unlock()
+            return s
+        }
+        set {
+            sessionLock.lock()
+            _activeSession = newValue
+            sessionLock.unlock()
+        }
+    }
 
     private let capture = ScreenCaptureManager()
     private let encoder = VideoEncoder()
+    private let audioEncoder = AudioEncoder()
+    private let cursorTracker = CursorTracker()
+    private let dirtyTileEncoder = DirtyTileEncoder()
     private let injector = InputInjector()
     private let clipboard = ClipboardManager()
     private let fileReceiver = FileReceiver()
     private let virtualDisplay = LDVirtualDisplayController()
+
+    private var activeVideoCodec: VideoCodecMode = .h264
+    private var audioCodecAACELD: Bool = false
+    private var cursorPlaneActive: Bool = false
+    private var dirtyTileActive: Bool = false
+    private var clientMetalCapable: Bool = false
+    private var activeFileToken: String = ""
+    private var hasEmittedFirstVideoKeyframe: Bool = false
+    private let mediaFlagsLock = NSLock()
+
+    // Accessed strictly on inputQueue
+    private var lastUdpMouseSeq: UInt32 = 0
+    private var hasLastUdpMouseSeq: Bool = false
+    private var lastUdpKeySeq: UInt32 = 0
+    private var hasLastUdpKeySeq: Bool = false
 
     private let selfTestMode: Bool
     private let overridePin: String?
@@ -62,6 +94,10 @@ final class HostServer: @unchecked Sendable {
     }
     private var preferredClientPixelWidth: Int = 0
     private var preferredClientPixelHeight: Int = 0
+    private var preferredClientScaleFactor: Double = 0.0
+    private var preferredClientPhysWidthMm: Double = 0.0
+    private var preferredClientPhysHeightMm: Double = 0.0
+    private var explicitUserMaxWidth: Int = 0
     private var selectedDisplayID: CGDirectDisplayID = 0
     private var pendingIssuedTrustToken: String? = nil
     private var sleepAssertionID: IOPMAssertionID = 0
@@ -79,9 +115,10 @@ final class HostServer: @unchecked Sendable {
 
     private(set) var status = StatusSnapshot() {
         didSet {
+            guard status != oldValue else { return }
+            let snap = status
             DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
-                self.onStatusChange?(self.status)
+                self?.onStatusChange?(snap)
             }
         }
     }
@@ -92,6 +129,7 @@ final class HostServer: @unchecked Sendable {
 
     // Telemetry counters
     private var sentFrames = 0
+    private var sentTiles = 0
     private var sentBytes = 0
     private var recvInputEvents = 0
     private var statsTimer: DispatchSourceTimer?
@@ -124,22 +162,32 @@ final class HostServer: @unchecked Sendable {
 
     private func isUdpTransportActive() -> Bool {
         udpStateLock.lock()
-        let v = udpTransportActive && activeUdpConn != nil && udpSessionId != 0
+        let v = udpTransportActive && udpSessionId != 0
         udpStateLock.unlock()
         return v
     }
 
     private func resetUdpSession() {
         udpStateLock.lock()
-        let oldConn = activeUdpConn
-        activeUdpConn = nil
         udpTransportActive = false
         udpSessionId = 0
         udpKey = Data()
-        udpFrameSeq = 0
         lastVideoConfigData = nil
         udpStateLock.unlock()
-        oldConn?.cancel()
+        udpSocket.clearSession()
+    }
+
+    private func setHasFirstKeyframe(_ val: Bool) {
+        mediaFlagsLock.lock()
+        hasEmittedFirstVideoKeyframe = val
+        mediaFlagsLock.unlock()
+    }
+
+    private func hasFirstKeyframe() -> Bool {
+        mediaFlagsLock.lock()
+        let v = hasEmittedFirstVideoKeyframe
+        mediaFlagsLock.unlock()
+        return v
     }
 
     private func sendTransportModeControl(sess: ClientSession, mode: String) {
@@ -149,7 +197,130 @@ final class HostServer: @unchecked Sendable {
         }
     }
 
+    private func sendDirtyTilePacket(_ pkt: Data, isRefinement: Bool, tsMs: UInt32) {
+        guard let sess = activeSession, sess.authenticated else { return }
+        let maxUdpFrame = Int(LD_UDP_MAX_CHUNKS) * Int(LD_UDP_MAX_CHUNK)
+        if isUdpTransportActive() && pkt.count <= maxUdpFrame {
+            udpSocket.sendDirtyTile(tileData: pkt, isRefinement: isRefinement, tsMs: tsMs) { [weak self] ok in
+                guard let self = self else { return }
+                if ok {
+                    self.networkQueue.async {
+                        self.sentTiles += 1
+                        self.sentBytes += pkt.count
+                    }
+                } else {
+                    sess.send(type: UInt8(LDMsgDirtyTile.rawValue), flags: isRefinement ? 1 : 0, payload: pkt, tsMs: tsMs, isVideoDelta: false)
+                }
+            }
+            return
+        }
+        sess.send(type: UInt8(LDMsgDirtyTile.rawValue), flags: isRefinement ? 1 : 0, payload: pkt, tsMs: tsMs, isVideoDelta: false)
+    }
+
     private func setupCallbacks() {
+        udpSocket.onHandshakeActivated = { [weak self] in
+            guard let self = self else { return }
+            self.udpStateLock.lock()
+            self.udpTransportActive = true
+            self.udpStateLock.unlock()
+            self.networkQueue.async { [weak self] in
+                guard let self = self, let sess = self.activeSession, sess.authenticated else { return }
+                self.sendTransportModeControl(sess: sess, mode: "udp")
+                if !self.selfTestMode {
+                    self.capture.requestImmediateFrame()
+                    self.encoder.forceKeyframe(reencodeLastFrame: true)
+                    if self.cursorPlaneActive {
+                        self.cursorTracker.resetClientCache()
+                    }
+                }
+            }
+        }
+        udpSocket.onTransportLost = { [weak self] in
+            guard let self = self else { return }
+            self.udpStateLock.lock()
+            let wasActive = self.udpTransportActive
+            self.udpTransportActive = false
+            self.udpStateLock.unlock()
+            if wasActive {
+                HostLog.info("UDP transport lost; falling back to TCP")
+                self.networkQueue.async { [weak self] in
+                    guard let self = self, let sess = self.activeSession, sess.authenticated else { return }
+                    self.sendTransportModeControl(sess: sess, mode: "tcp")
+                    if !self.selfTestMode {
+                        self.capture.requestImmediateFrame()
+                        self.encoder.forceKeyframe(reencodeLastFrame: true)
+                    }
+                }
+            }
+        }
+        udpSocket.onInputMouse = { [weak self] seq, list in
+            guard let self = self else { return }
+            self.inputQueue.async { [weak self] in
+                guard let self = self else { return }
+                let diff = self.hasLastUdpMouseSeq ? Int32(bitPattern: seq &- self.lastUdpMouseSeq) : 1
+                guard diff > 0 else { return }
+                self.lastUdpMouseSeq = seq
+                self.hasLastUdpMouseSeq = true
+
+                let toApply: [LDMousePayload]
+                if diff >= 2 && list.count == 2 {
+                    toApply = list
+                } else if let last = list.last {
+                    toApply = [last]
+                } else {
+                    return
+                }
+
+                self.networkQueue.async { [weak self] in
+                    self?.recvInputEvents += toApply.count
+                }
+                if !self.selfTestMode {
+                    self.capture.noteUserInput()
+                    for ev in toApply {
+                        if ev.subtype == UInt8(LDMouseLeftDown.rawValue) || ev.subtype == UInt8(LDMouseRightDown.rawValue) {
+                            self.wakeDisplayIfNeeded(force: false)
+                        }
+                        self.injector.handleMouse(ev)
+                    }
+                    if self.cursorPlaneActive {
+                        self.cursorTracker.checkNow()
+                    }
+                }
+            }
+        }
+        udpSocket.onInputKey = { [weak self] seq, list in
+            guard let self = self else { return }
+            self.inputQueue.async { [weak self] in
+                guard let self = self else { return }
+                let diff = self.hasLastUdpKeySeq ? Int32(bitPattern: seq &- self.lastUdpKeySeq) : 1
+                guard diff > 0 else { return }
+                self.lastUdpKeySeq = seq
+                self.hasLastUdpKeySeq = true
+
+                let toApply: [LDKeyPayload]
+                if diff >= 2 && list.count == 2 {
+                    toApply = list
+                } else if let last = list.last {
+                    toApply = [last]
+                } else {
+                    return
+                }
+
+                self.networkQueue.async { [weak self] in
+                    self?.recvInputEvents += toApply.count
+                }
+                if !self.selfTestMode {
+                    self.capture.noteUserInput()
+                    for ev in toApply {
+                        if ev.subtype == UInt8(LDKeyDown.rawValue) {
+                            self.wakeDisplayIfNeeded(force: false)
+                        }
+                        self.injector.handleKey(ev)
+                    }
+                }
+            }
+        }
+
         encoder.onConfig = { [weak self] cfgData in
             guard let self = self else { return }
             self.udpStateLock.lock()
@@ -159,11 +330,17 @@ final class HostServer: @unchecked Sendable {
         }
         encoder.onFrame = { [weak self] frameData, isKey, tsMs in
             guard let self = self, let sess = self.activeSession, sess.authenticated else { return }
+            if isKey {
+                self.setHasFirstKeyframe(true)
+            }
             let maxUdpFrame = Int(LD_UDP_MAX_CHUNKS) * Int(LD_UDP_MAX_CHUNK)
             if self.isUdpTransportActive() && frameData.count <= maxUdpFrame {
-                self.udpQueue.async { [weak self] in
+                self.udpStateLock.lock()
+                let cfg = isKey ? self.lastVideoConfigData : nil
+                self.udpStateLock.unlock()
+                self.udpSocket.sendVideoFrame(frameData: frameData, isKey: isKey, tsMs: tsMs, videoConfig: cfg) { [weak self] ok in
                     guard let self = self else { return }
-                    if self.sendVideoFrameOverUDP(frameData: frameData, isKey: isKey, tsMs: tsMs) {
+                    if ok {
                         self.networkQueue.async { [weak self] in
                             guard let self = self else { return }
                             self.sentFrames += 1
@@ -177,13 +354,86 @@ final class HostServer: @unchecked Sendable {
             }
             sess.send(type: UInt8(LDMsgVideoFrame.rawValue), flags: isKey ? 1 : 0, payload: frameData, tsMs: tsMs, isVideoDelta: !isKey)
         }
-        capture.onVideoFrame = { [weak self] pb, pts, tsMs in
+        dirtyTileEncoder.requestOneShotBGRA = { [weak self] done in
+            self?.capture.captureOneShotBGRA(completion: done)
+        }
+        dirtyTileEncoder.onRefinementTileReady = { [weak self] pkt in
+            self?.sendDirtyTilePacket(pkt, isRefinement: true, tsMs: 0)
+        }
+        capture.onVideoFrame = { [weak self] pb, pts, tsMs, dirtyRects in
             guard let self = self, self.isPipelineReady() else { return }
+            if self.dirtyTileActive && self.hasFirstKeyframe() {
+                if let microPkt = self.dirtyTileEncoder.tryEncodeMicroTile(
+                    pixelBuffer: pb,
+                    dirtyRects: dirtyRects,
+                    screenW: self.capture.pixelWidth,
+                    screenH: self.capture.pixelHeight
+                ) {
+                    self.sendDirtyTilePacket(microPkt, isRefinement: false, tsMs: tsMs)
+                    return
+                }
+            }
             self.encoder.encode(pixelBuffer: pb, pts: pts, timestampMs: tsMs)
+            if self.dirtyTileActive {
+                self.dirtyTileEncoder.recordVideoFrame(pixelBuffer: pb, dirtyRects: dirtyRects)
+            }
+        }
+        audioEncoder.onEncodedFrame = { [weak self] aacData, seq, tsMs in
+            guard let self = self, let sess = self.activeSession, sess.authenticated else { return }
+            if self.isUdpTransportActive() {
+                self.udpSocket.sendAudioAAC(seq: seq, aacData: aacData, tsMs: tsMs) { ok in
+                    if !ok {
+                        var pkt = Data(capacity: 2 + aacData.count)
+                        var seqBE = seq.bigEndian
+                        pkt.append(Data(bytes: &seqBE, count: 2))
+                        pkt.append(aacData)
+                        sess.send(type: UInt8(LDMsgAudioAAC.rawValue), flags: 0, payload: pkt, tsMs: tsMs, isVideoDelta: false)
+                    }
+                }
+            } else {
+                var pkt = Data(capacity: 2 + aacData.count)
+                var seqBE = seq.bigEndian
+                pkt.append(Data(bytes: &seqBE, count: 2))
+                pkt.append(aacData)
+                sess.send(type: UInt8(LDMsgAudioAAC.rawValue), flags: 0, payload: pkt, tsMs: tsMs, isVideoDelta: false)
+            }
         }
         capture.onAudioPCM = { [weak self] pcm, tsMs in
             guard let self = self, let sess = self.activeSession, sess.authenticated else { return }
-            sess.send(type: UInt8(LDMsgAudioPCM.rawValue), flags: 0, payload: pcm, tsMs: tsMs, isVideoDelta: false)
+            if self.audioCodecAACELD {
+                self.audioEncoder.encode(pcm: pcm, timestampMs: tsMs)
+            } else {
+                sess.send(type: UInt8(LDMsgAudioPCM.rawValue), flags: 0, payload: pcm, tsMs: tsMs, isVideoDelta: false)
+            }
+        }
+        cursorTracker.onCursorShape = { [weak self] pkt in
+            guard let self = self, let sess = self.activeSession, sess.authenticated else { return }
+            sess.send(type: UInt8(LDMsgCursorShape.rawValue), flags: 0, payload: pkt, tsMs: 0, isVideoDelta: false)
+        }
+        cursorTracker.onCursorId = { [weak self] cid, visible in
+            guard let self = self, let sess = self.activeSession, sess.authenticated else { return }
+            if self.isUdpTransportActive() {
+                self.udpSocket.sendCursorId(cursorId: cid, visible: visible)
+            } else {
+                var ch = LDCursorHeader(
+                    cursorId: cid,
+                    width: 0,
+                    height: 0,
+                    hotX: 0,
+                    hotY: 0,
+                    visible: visible ? 1 : 0,
+                    scaleX10: 10,
+                    reserved: 0,
+                    lz4Len: 0
+                )
+                var pkt = Data(count: Int(LD_CURSOR_HEADER_SIZE))
+                pkt.withUnsafeMutableBytes { raw in
+                    if let ptr = raw.bindMemory(to: UInt8.self).baseAddress {
+                        ld_write_cursor_header(ptr, &ch)
+                    }
+                }
+                sess.send(type: UInt8(LDMsgCursorShape.rawValue), flags: 0, payload: pkt, tsMs: 0, isVideoDelta: false)
+            }
         }
         capture.onError = { [weak self] msg in
             HostLog.error("SCStream stopped with error: \(msg)")
@@ -222,6 +472,9 @@ final class HostServer: @unchecked Sendable {
         let tcpOpts = NWProtocolTCP.Options()
         tcpOpts.noDelay = true
         tcpOpts.enableKeepalive = true
+        tcpOpts.keepaliveIdle = 5
+        tcpOpts.keepaliveInterval = 2
+        tcpOpts.keepaliveCount = 3
 
         let tlsOpts = NWProtocolTLS.Options()
         let sec = tlsOpts.securityProtocolOptions
@@ -256,12 +509,13 @@ final class HostServer: @unchecked Sendable {
                 self.status.listening = true
                 self.status.actualPort = actual
                 HostLog.info("HostServer listening on port \(actual)")
-                self.startUdpListener(preferredPort: self.selfTestMode ? 0 : actual) { [weak self] in
-                    guard let self = self else { return }
-                    if self.selfTestMode {
-                        print("LANDESK_SELFTEST_PORT=\(actual)")
-                        fflush(stdout)
-                    }
+                let uPort = self.udpSocket.start(preferredPort: self.selfTestMode ? 0 : actual)
+                self.udpStateLock.lock()
+                self.actualUdpPort = uPort
+                self.udpStateLock.unlock()
+                if self.selfTestMode {
+                    print("LANDESK_SELFTEST_PORT=\(actual)")
+                    fflush(stdout)
                 }
             case .failed(let err):
                 HostLog.error("LanDesk listener failed: \(err.localizedDescription)")
@@ -290,11 +544,15 @@ final class HostServer: @unchecked Sendable {
         t.setEventHandler { [weak self] in
             guard let self = self else { return }
             let fps = self.sentFrames
+            let tiles = self.sentTiles
             let mbps = (Double(self.sentBytes) * 8.0) / 1_000_000.0
             let inEv = self.recvInputEvents
             self.sentFrames = 0
+            self.sentTiles = 0
             self.sentBytes = 0
-            self.recvInputEvents = 0
+            if !self.selfTestMode {
+                self.recvInputEvents = 0
+            }
             if let sess = self.activeSession, sess.authenticated {
                 self.status.activeFps = fps
                 self.status.activeMbps = (mbps * 10.0).rounded() / 10.0
@@ -304,12 +562,14 @@ final class HostServer: @unchecked Sendable {
                     self.heartbeatTicks &+= 1
                     if self.heartbeatTicks % 10 == 0 {
                         let transport = self.isUdpTransportActive() ? "udp" : "tcp"
-                        HostLog.info("heartbeat fps=\(fps) mbps=\(self.status.activeMbps) inEv=\(inEv) transport=\(transport) vd=\(self.status.virtualDisplayActive) locked=\(self.lastReportedScreenLocked ?? false) secureInput=\(self.cachedSecureInput)")
+                        HostLog.info("heartbeat fps=\(fps) tile=\(tiles) mbps=\(self.status.activeMbps) inEv=\(inEv) codec=\(self.activeVideoCodec.rawValue) transport=\(transport) vd=\(self.status.virtualDisplayActive) locked=\(self.lastReportedScreenLocked ?? false) secureInput=\(self.cachedSecureInput)")
                     }
                 }
             } else {
-                self.status.activeFps = 0
-                self.status.activeMbps = 0
+                if self.status.activeFps != 0 || self.status.activeMbps != 0 {
+                    self.status.activeFps = 0
+                    self.status.activeMbps = 0
+                }
             }
         }
         t.resume()
@@ -322,14 +582,18 @@ final class HostServer: @unchecked Sendable {
         clipboard.stop()
         listener?.cancel()
         listener = nil
-        udpListener?.cancel()
-        udpListener = nil
+        udpSocket.stop()
         actualUdpPort = 0
         resetUdpSession()
         let pending = Array(pendingSessions.values)
         pendingSessions.removeAll()
         for p in pending {
-            p.close()
+            p.close(reason: "host_stop")
+        }
+        let files = Array(fileSessions.values)
+        fileSessions.removeAll()
+        for f in files {
+            f.close(reason: "host_stop")
         }
         disconnectActiveClient()
         virtualDisplay.disable()
@@ -366,310 +630,6 @@ final class HostServer: @unchecked Sendable {
     func setClipboardEnabled(_ enabled: Bool) {
         config.clipboardEnabled = enabled
         clipboard.enabled = enabled
-    }
-
-    private func startUdpListener(preferredPort: UInt16, onReady: (@Sendable () -> Void)? = nil) {
-        udpListener?.cancel()
-        udpListener = nil
-
-        let udpParams = NWParameters.udp
-        udpParams.allowLocalEndpointReuse = true
-
-        var createdListener: NWListener?
-        if preferredPort != 0, let p = NWEndpoint.Port(rawValue: preferredPort) {
-            createdListener = try? NWListener(using: udpParams, on: p)
-        }
-        if createdListener == nil {
-            createdListener = try? NWListener(using: udpParams, on: .any)
-        }
-        guard let ul = createdListener else {
-            HostLog.error("Failed to create UDP media listener")
-            onReady?()
-            return
-        }
-
-        var didFireReady = false
-        let fireReadyOnce = {
-            if !didFireReady {
-                didFireReady = true
-                onReady?()
-            }
-        }
-
-        ul.stateUpdateHandler = { [weak self] state in
-            guard let self = self else { return }
-            switch state {
-            case .ready:
-                let uPort = ul.port?.rawValue ?? preferredPort
-                self.udpStateLock.lock()
-                self.actualUdpPort = uPort
-                self.udpStateLock.unlock()
-                HostLog.info("UDP media listener ready on port \(uPort)")
-                fireReadyOnce()
-            case .failed(let err):
-                HostLog.error("UDP media listener failed: \(err.localizedDescription)")
-                self.udpStateLock.lock()
-                self.actualUdpPort = 0
-                self.udpStateLock.unlock()
-                fireReadyOnce()
-            default:
-                break
-            }
-        }
-        ul.newConnectionHandler = { [weak self] conn in
-            self?.acceptUdpConnection(conn)
-        }
-        ul.start(queue: udpQueue)
-        self.udpListener = ul
-    }
-
-    private func acceptUdpConnection(_ conn: NWConnection) {
-        conn.stateUpdateHandler = { [weak self, weak conn] state in
-            guard let self = self, let conn = conn else { return }
-            switch state {
-            case .failed, .cancelled:
-                self.udpStateLock.lock()
-                let wasCurrent = (self.activeUdpConn === conn)
-                if wasCurrent {
-                    self.activeUdpConn = nil
-                    self.udpTransportActive = false
-                }
-                self.udpStateLock.unlock()
-                if wasCurrent {
-                    HostLog.info("UDP connection closed; falling back to TCP")
-                    self.networkQueue.async { [weak self] in
-                        guard let self = self, let sess = self.activeSession, sess.authenticated else { return }
-                        self.sendTransportModeControl(sess: sess, mode: "tcp")
-                        if !self.selfTestMode {
-                            self.capture.requestImmediateFrame()
-                            self.encoder.forceKeyframe(reencodeLastFrame: true)
-                        }
-                    }
-                }
-            default:
-                break
-            }
-        }
-        conn.start(queue: udpQueue)
-        udpReceiveLoop(conn)
-    }
-
-    private func udpReceiveLoop(_ conn: NWConnection) {
-        conn.receiveMessage { [weak self] data, _, _, error in
-            guard let self = self else { return }
-            if error != nil {
-                conn.cancel()
-                return
-            }
-            if let data = data, data.count >= Int(LD_UDP_HEADER_SIZE + LD_UDP_TAG_SIZE) {
-                self.handleUdpDatagram(data, on: conn)
-            }
-            self.udpReceiveLoop(conn)
-        }
-    }
-
-    private func sealUdpPacket(key: Data, header: inout LDUdpHeader, payload: UnsafePointer<UInt8>?) -> Data? {
-        guard key.count == Int(LD_UDP_KEY_SIZE) else { return nil }
-        let totalCap = Int(LD_UDP_HEADER_SIZE) + Int(header.payloadLen) + Int(LD_UDP_TAG_SIZE)
-        var out = Data(count: totalCap)
-        var outLen = 0
-        let ok = out.withUnsafeMutableBytes { outRaw -> Bool in
-            guard let outPtr = outRaw.bindMemory(to: UInt8.self).baseAddress else { return false }
-            return key.withUnsafeBytes { keyRaw -> Bool in
-                guard let keyPtr = keyRaw.bindMemory(to: UInt8.self).baseAddress else { return false }
-                return ld_udp_seal_packet(keyPtr, &header, payload, outPtr, totalCap, &outLen)
-            }
-        }
-        guard ok, outLen == totalCap else { return nil }
-        return out
-    }
-
-    private func handleUdpDatagram(_ data: Data, on conn: NWConnection) {
-        udpStateLock.lock()
-        let sid = udpSessionId
-        let key = udpKey
-        udpStateLock.unlock()
-        guard sid != 0, key.count == Int(LD_UDP_KEY_SIZE) else { return }
-
-        var hdr = LDUdpHeader()
-        var plain = [UInt8](repeating: 0, count: Int(LD_UDP_MAX_CHUNK))
-        let opened = data.withUnsafeBytes { inRaw -> Bool in
-            guard let inPtr = inRaw.bindMemory(to: UInt8.self).baseAddress else { return false }
-            return key.withUnsafeBytes { keyRaw -> Bool in
-                guard let keyPtr = keyRaw.bindMemory(to: UInt8.self).baseAddress else { return false }
-                return ld_udp_open_packet(keyPtr, inPtr, data.count, &hdr, &plain, plain.count)
-            }
-        }
-        guard opened, hdr.sessionId == sid, hdr.type == UInt8(LDUdpHello.rawValue) else { return }
-
-        var ackHdr = LDUdpHeader()
-        ackHdr.type = UInt8(LDUdpAck.rawValue)
-        ackHdr.flags = 0
-        ackHdr.sessionId = sid
-        ackHdr.frameId = hdr.frameId
-        ackHdr.shardIdx = 0
-        ackHdr.shardCount = 1
-        ackHdr.timestampMs = 0
-        ackHdr.payloadLen = 0
-        ackHdr.origLen = 0
-        if let ackPkt = sealUdpPacket(key: key, header: &ackHdr, payload: nil) {
-            conn.send(content: ackPkt, completion: .idempotent)
-        }
-
-        udpStateLock.lock()
-        let oldConn = activeUdpConn
-        let wasActive = udpTransportActive
-        activeUdpConn = conn
-        udpTransportActive = true
-        udpStateLock.unlock()
-
-        if oldConn !== conn, let prev = oldConn {
-            prev.cancel()
-        }
-        if !wasActive || oldConn !== conn {
-            HostLog.info("UDP video transport activated for session \(sid)")
-            networkQueue.async { [weak self] in
-                guard let self = self, let sess = self.activeSession, sess.authenticated else { return }
-                self.sendTransportModeControl(sess: sess, mode: "udp")
-                if !self.selfTestMode {
-                    self.capture.requestImmediateFrame()
-                    self.encoder.forceKeyframe(reencodeLastFrame: true)
-                }
-            }
-        }
-    }
-
-    @discardableResult
-    private func sendVideoFrameOverUDP(frameData: Data, isKey: Bool, tsMs: UInt32) -> Bool {
-        let maxChunk = Int(LD_UDP_MAX_CHUNK)
-        let chunkCount = max(1, (frameData.count + maxChunk - 1) / maxChunk)
-        guard chunkCount <= Int(LD_UDP_MAX_CHUNKS) else { return false }
-
-        udpStateLock.lock()
-        let active = udpTransportActive
-        let conn = activeUdpConn
-        let sid = udpSessionId
-        let key = udpKey
-        let cfg = lastVideoConfigData
-        var frameId: UInt32 = 0
-        if active && conn != nil && sid != 0 && key.count == Int(LD_UDP_KEY_SIZE) {
-            udpFrameSeq &+= 1
-            if udpFrameSeq == 0 { udpFrameSeq = 1 }
-            frameId = udpFrameSeq
-        }
-        udpStateLock.unlock()
-
-        guard active, let udpConn = conn, frameId != 0, key.count == Int(LD_UDP_KEY_SIZE) else {
-            return false
-        }
-
-        var packets: [Data] = []
-        packets.reserveCapacity(chunkCount + (chunkCount + Int(LD_UDP_FEC_GROUP) - 1) / Int(LD_UDP_FEC_GROUP) + 1)
-
-        if isKey, let cfgData = cfg, cfgData.count > 0, cfgData.count <= maxChunk {
-            var cfgHdr = LDUdpHeader()
-            cfgHdr.type = UInt8(LDUdpVideoConfig.rawValue)
-            cfgHdr.flags = 1
-            cfgHdr.sessionId = sid
-            cfgHdr.frameId = frameId
-            cfgHdr.shardIdx = 0
-            cfgHdr.shardCount = 1
-            cfgHdr.timestampMs = tsMs
-            cfgHdr.payloadLen = UInt16(cfgData.count)
-            cfgHdr.origLen = UInt16(cfgData.count)
-            let pkt: Data? = cfgData.withUnsafeBytes { raw in
-                guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
-                return sealUdpPacket(key: key, header: &cfgHdr, payload: ptr)
-            }
-            if let pkt = pkt {
-                packets.append(pkt)
-            }
-        }
-
-        frameData.withUnsafeBytes { raw in
-            let base = raw.bindMemory(to: UInt8.self).baseAddress
-            for i in 0..<chunkCount {
-                let offset = i * maxChunk
-                let shardLen = min(maxChunk, frameData.count - offset)
-                var hdr = LDUdpHeader()
-                hdr.type = UInt8(LDUdpVideoChunk.rawValue)
-                hdr.flags = isKey ? 1 : 0
-                hdr.sessionId = sid
-                hdr.frameId = frameId
-                hdr.shardIdx = UInt16(i)
-                hdr.shardCount = UInt16(chunkCount)
-                hdr.timestampMs = tsMs
-                hdr.payloadLen = UInt16(shardLen)
-                hdr.origLen = UInt16(shardLen)
-                if let pkt = sealUdpPacket(key: key, header: &hdr, payload: shardLen > 0 ? base?.advanced(by: offset) : nil) {
-                    packets.append(pkt)
-                }
-            }
-
-            let groupSize = Int(LD_UDP_FEC_GROUP)
-            var gStart = 0
-            while gStart < chunkCount {
-                let gLen = min(groupSize, chunkCount - gStart)
-                var maxLen = 0
-                for j in 0..<gLen {
-                    let sOff = (gStart + j) * maxChunk
-                    let sLen = min(maxChunk, frameData.count - sOff)
-                    if sLen > maxLen { maxLen = sLen }
-                }
-                if maxLen > 0, let base = base {
-                    var parity = [UInt8](repeating: 0, count: maxLen)
-                    var xorLen: UInt16 = 0
-                    for j in 0..<gLen {
-                        let sOff = (gStart + j) * maxChunk
-                        let sLen = min(maxChunk, frameData.count - sOff)
-                        xorLen ^= UInt16(sLen)
-                        for b in 0..<sLen {
-                            parity[b] ^= base[sOff + b]
-                        }
-                    }
-                    var fecHdr = LDUdpHeader()
-                    fecHdr.type = UInt8(LDUdpVideoFec.rawValue)
-                    fecHdr.flags = isKey ? 1 : 0
-                    fecHdr.sessionId = sid
-                    fecHdr.frameId = frameId
-                    fecHdr.shardIdx = UInt16(gStart)
-                    fecHdr.shardCount = UInt16(gLen)
-                    fecHdr.timestampMs = tsMs
-                    fecHdr.payloadLen = UInt16(maxLen)
-                    fecHdr.origLen = xorLen
-                    let fecPkt = parity.withUnsafeBufferPointer { pRaw -> Data? in
-                        sealUdpPacket(key: key, header: &fecHdr, payload: pRaw.baseAddress)
-                    }
-                    if let fecPkt = fecPkt {
-                        packets.append(fecPkt)
-                    }
-                }
-                gStart += groupSize
-            }
-        }
-
-        let batchSize = 16
-        var idx = 0
-        while idx < packets.count {
-            let end = min(idx + batchSize, packets.count)
-            udpConn.batch {
-                for p in packets[idx..<end] {
-                    udpConn.send(content: p, completion: .contentProcessed { [weak self, weak udpConn] err in
-                        if let err = err {
-                            HostLog.error("UDP send error: \(err.localizedDescription)")
-                            self?.udpQueue.async {
-                                udpConn?.cancel()
-                            }
-                        }
-                    })
-                }
-            }
-            idx = end
-            if idx < packets.count {
-                usleep(300)
-            }
-        }
-        return true
     }
 
     private func acceptConnection(_ conn: NWConnection) {
@@ -752,6 +712,23 @@ final class HostServer: @unchecked Sendable {
         }
     }
 
+    static func computeVirtualDisplayGeometry(clientW: Int, clientH: Int, clientScale: Double, userMaxW: Int) -> (width: Int, height: Int, hiDPI: Bool) {
+        let cw = Double(max(1, clientW))
+        let ch = Double(max(1, clientH))
+        let capH = 2400.0
+        let scale: Double
+        if userMaxW > 0 {
+            let targetW = Double(max(1024, min(3840, userMaxW)))
+            scale = min(targetW / cw, capH / ch)
+        } else {
+            scale = min(1.0, min(3840.0 / cw, capH / ch))
+        }
+        let vdW = max(1024, Int((cw * scale).rounded())) & ~1
+        let vdH = max(600, Int((ch * scale).rounded())) & ~1
+        let hiDPI = (clientScale > 0.1) ? (clientScale >= 1.5 && vdW >= 2000) : (vdW >= 2000)
+        return (vdW, vdH, hiDPI)
+    }
+
     private func sendSessionState(sess: ClientSession, force: Bool = false) {
         guard !selfTestMode, sess.authenticated else { return }
         let st = Self.currentSessionLockState(cachedSecureInput: cachedSecureInput)
@@ -782,16 +759,39 @@ final class HostServer: @unchecked Sendable {
         let prev = pipelineTask
         prev?.cancel()
         setPipelineReady(false)
+        setHasFirstKeyframe(false)
         activeSession = nil
+        activeFileToken = ""
+        cursorPlaneActive = false
+        dirtyTileActive = false
+        clientMetalCapable = false
+        audioCodecAACELD = false
         lastReportedScreenLocked = nil
         lastReportedSecureInput = nil
+        preferredClientScaleFactor = 0.0
+        preferredClientPhysWidthMm = 0.0
+        preferredClientPhysHeightMm = 0.0
         heartbeatTicks = 0
         captureRestartCount = 0
         status.clientName = nil
         status.activeFps = 0
         status.activeMbps = 0
+        cursorTracker.stop()
+        dirtyTileEncoder.cancelPending()
+        audioEncoder.reset()
         fileReceiver.cancelAll()
-        injector.resetState()
+        let files = Array(fileSessions.values)
+        fileSessions.removeAll()
+        for f in files {
+            f.close(reason: "session_cleanup")
+        }
+        inputQueue.async { [weak self] in
+            self?.injector.resetState()
+            self?.lastUdpMouseSeq = 0
+            self?.hasLastUdpMouseSeq = false
+            self?.lastUdpKeySeq = 0
+            self?.hasLastUdpKeySeq = false
+        }
         releaseSleepAssertion()
         if !selfTestMode {
             encoder.invalidate()
@@ -810,7 +810,7 @@ final class HostServer: @unchecked Sendable {
     private func disconnectActiveClient() {
         let old = activeSession
         cleanupSession()
-        old?.close()
+        old?.close(reason: "host_stop")
     }
 
     private func handlePacket(sess: ClientSession, header: LDFrameHeader, payload: Data) {
@@ -825,28 +825,37 @@ final class HostServer: @unchecked Sendable {
             guard sess.authenticated, !selfTestMode else { return }
             recvInputEvents += 1
             capture.noteUserInput()
-            payload.withUnsafeBytes { raw in
-                guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
-                var ev = LDMousePayload()
-                if ld_read_mouse(ptr, payload.count, &ev) {
-                    if ev.subtype == UInt8(LDMouseLeftDown.rawValue) || ev.subtype == UInt8(LDMouseRightDown.rawValue) {
-                        wakeDisplayIfNeeded(force: false)
+            inputQueue.async { [weak self] in
+                guard let self = self else { return }
+                payload.withUnsafeBytes { raw in
+                    guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                    var ev = LDMousePayload()
+                    if ld_read_mouse(ptr, payload.count, &ev) {
+                        if ev.subtype == UInt8(LDMouseLeftDown.rawValue) || ev.subtype == UInt8(LDMouseRightDown.rawValue) {
+                            self.wakeDisplayIfNeeded(force: false)
+                        }
+                        self.injector.handleMouse(ev)
+                        if self.cursorPlaneActive {
+                            self.cursorTracker.checkNow()
+                        }
                     }
-                    injector.handleMouse(ev)
                 }
             }
         case LDMsgKeyEvent:
             guard sess.authenticated, !selfTestMode else { return }
             recvInputEvents += 1
             capture.noteUserInput()
-            payload.withUnsafeBytes { raw in
-                guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
-                var ev = LDKeyPayload()
-                if ld_read_key(ptr, payload.count, &ev) {
-                    if ev.subtype == UInt8(LDKeyDown.rawValue) {
-                        wakeDisplayIfNeeded(force: false)
+            inputQueue.async { [weak self] in
+                guard let self = self else { return }
+                payload.withUnsafeBytes { raw in
+                    guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                    var ev = LDKeyPayload()
+                    if ld_read_key(ptr, payload.count, &ev) {
+                        if ev.subtype == UInt8(LDKeyDown.rawValue) {
+                            self.wakeDisplayIfNeeded(force: false)
+                        }
+                        self.injector.handleKey(ev)
                     }
-                    injector.handleKey(ev)
                 }
             }
         case LDMsgClipboard:
@@ -888,6 +897,32 @@ final class HostServer: @unchecked Sendable {
 
     private func handleHello(sess: ClientSession, payload: Data) {
         let obj = (try? JSONSerialization.jsonObject(with: payload) as? [String: Any]) ?? [:]
+        if let role = obj["role"] as? String, role == "file" {
+            let tok = obj["fileToken"] as? String ?? ""
+            pendingSessions.removeValue(forKey: ObjectIdentifier(sess))
+            if !tok.isEmpty && tok == activeFileToken && activeSession != nil {
+                sess.authenticated = true
+                fileSessions[ObjectIdentifier(sess)] = sess
+                sess.onClose = { [weak self, weak sess] in
+                    guard let self = self, let sess = sess else { return }
+                    self.fileSessions.removeValue(forKey: ObjectIdentifier(sess))
+                }
+                let okMsg: [String: Any] = ["ok": true, "role": "file"]
+                if let d = try? JSONSerialization.data(withJSONObject: okMsg) {
+                    sess.send(type: UInt8(LDMsgWelcome.rawValue), flags: 0, payload: d, tsMs: 0, isVideoDelta: false)
+                }
+            } else {
+                let badMsg: [String: Any] = ["ok": false, "role": "file", "error": "Invalid file token"]
+                if let d = try? JSONSerialization.data(withJSONObject: badMsg) {
+                    sess.send(type: UInt8(LDMsgWelcome.rawValue), flags: 0, payload: d, tsMs: 0, isVideoDelta: false)
+                }
+                networkQueue.asyncAfter(deadline: .now() + 0.2) {
+                    sess.close(reason: "invalid_file_token")
+                }
+            }
+            return
+        }
+
         let clientPin = obj["pin"] as? String ?? ""
         let clientName = obj["clientName"] as? String ?? "远程 Mac"
         let clientId = obj["clientId"] as? String ?? ""
@@ -961,7 +996,7 @@ final class HostServer: @unchecked Sendable {
                         case .deny:
                             self.sendWelcome(sess: sess, ok: false, error: "被控端已拒绝此次连接请求", screenW: 0, screenH: 0, scale: 1.0)
                             self.networkQueue.asyncAfter(deadline: .now() + 0.2) {
-                                sess.close()
+                                sess.close(reason: "approval_denied")
                             }
                         }
                     }
@@ -972,7 +1007,7 @@ final class HostServer: @unchecked Sendable {
 
         sendWelcome(sess: sess, ok: false, error: "配对码错误，请核对被控端菜单栏上的 6 位数字", screenW: 0, screenH: 0, scale: 1.0)
         networkQueue.asyncAfter(deadline: .now() + 0.2) {
-            sess.close()
+            sess.close(reason: "auth_rejected")
         }
     }
 
@@ -999,25 +1034,59 @@ final class HostServer: @unchecked Sendable {
         if let audio = helloObj["audioEnabled"] as? Bool {
             config.audioEnabled = audio
         }
-        if let mw = helloObj["maxCaptureWidth"] as? Int, (mw == 1920 || mw == 2560 || mw == 2880 || mw == 3840) {
-            config.maxCaptureWidth = mw
+        if let mw = helloObj["maxCaptureWidth"] as? Int,
+           (mw == 0 || mw == 1280 || mw == 1440 || mw == 1920 || mw == 2560 || mw == 2880 || mw == 3840) {
+            if mw == 0 {
+                explicitUserMaxWidth = 0
+            } else {
+                config.maxCaptureWidth = mw
+                explicitUserMaxWidth = mw
+            }
+        } else {
+            explicitUserMaxWidth = 0
         }
-        if let cw = helloObj["clientPixelWidth"] as? Int, let ch = helloObj["clientPixelHeight"] as? Int, cw >= 1280, ch >= 800 {
+        if let cw = helloObj["clientPixelWidth"] as? Int, let ch = helloObj["clientPixelHeight"] as? Int, cw >= 1024, ch >= 600 {
             preferredClientPixelWidth = cw
             preferredClientPixelHeight = ch
         } else {
             preferredClientPixelWidth = 0
             preferredClientPixelHeight = 0
         }
+        preferredClientScaleFactor = (helloObj["clientScaleFactor"] as? Double)
+            ?? ((helloObj["clientScaleFactor"] as? NSNumber)?.doubleValue ?? 0.0)
+        preferredClientPhysWidthMm = (helloObj["clientPhysicalWidthMm"] as? Double)
+            ?? ((helloObj["clientPhysicalWidthMm"] as? NSNumber)?.doubleValue ?? 0.0)
+        preferredClientPhysHeightMm = (helloObj["clientPhysicalHeightMm"] as? Double)
+            ?? ((helloObj["clientPhysicalHeightMm"] as? NSNumber)?.doubleValue ?? 0.0)
 
         if let prev = activeSession, prev !== sess {
-            prev.close()
+            prev.close(reason: "replaced_by_new_session")
         }
-        activeSession = sess
         sess.authenticated = true
+        activeSession = sess
         status.clientName = clientName
 
         resetUdpSession()
+        let hevcCapable = (helloObj["hevcCapable"] as? Bool) ?? false
+        activeVideoCodec = hevcCapable ? .hevc : .h264
+        audioCodecAACELD = ((helloObj["audioCodec"] as? String) == "aac-eld")
+        cursorPlaneActive = (helloObj["cursorPlaneCapable"] as? Bool) ?? false
+        dirtyTileActive = (helloObj["dirtyTileCapable"] as? Bool) ?? false
+        clientMetalCapable = (helloObj["metalCapable"] as? Bool) ?? dirtyTileActive
+        setHasFirstKeyframe(false)
+        audioEncoder.reset()
+        dirtyTileEncoder.cancelPending()
+        if cursorPlaneActive && !selfTestMode {
+            cursorTracker.start()
+        } else {
+            cursorTracker.stop()
+        }
+        if (helloObj["fileDataLaneCapable"] as? Bool) ?? false {
+            activeFileToken = (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "").lowercased()
+        } else {
+            activeFileToken = ""
+        }
+
         let udpCapable = (helloObj["udpCapable"] as? Bool) ?? false
         udpStateLock.lock()
         let uPort = actualUdpPort
@@ -1034,6 +1103,7 @@ final class HostServer: @unchecked Sendable {
             if secStatus == errSecSuccess {
                 udpSessionId = sid
                 udpKey = keyBytes
+                udpSocket.configureSession(sessionId: sid, key: keyBytes)
             }
         }
         udpStateLock.unlock()
@@ -1052,7 +1122,7 @@ final class HostServer: @unchecked Sendable {
             return
         }
 
-        HostLog.info("Client authenticated name=\(clientName) fps=\(config.fps) mbps=\(config.bitrateMbps) maxW=\(config.maxCaptureWidth) vd=\(config.virtualDisplayEnabled) clientPx=\(preferredClientPixelWidth)x\(preferredClientPixelHeight)")
+        HostLog.info("Client authenticated name=\(clientName) fps=\(config.fps) mbps=\(config.bitrateMbps) maxW=\(config.maxCaptureWidth) codec=\(activeVideoCodec.rawValue) aac=\(audioCodecAACELD) cursorPlane=\(cursorPlaneActive) tile=\(dirtyTileActive) metal=\(clientMetalCapable) vd=\(config.virtualDisplayEnabled) clientPx=\(preferredClientPixelWidth)x\(preferredClientPixelHeight)")
         acquireSleepAssertion()
         wakeDisplayIfNeeded(force: true)
         reconfigureGeneration &+= 1
@@ -1069,27 +1139,32 @@ final class HostServer: @unchecked Sendable {
         setPipelineReady(false)
         guard shouldContinuePipeline(for: sess, generation: generation) else { return }
 
-        let (selDispID, cw, ch) = networkQueue.sync {
-            (self.selectedDisplayID, self.preferredClientPixelWidth, self.preferredClientPixelHeight)
+        let (selDispID, cw, ch, cScale, cPhysW, cPhysH, userMaxW) = networkQueue.sync {
+            (self.selectedDisplayID, self.preferredClientPixelWidth, self.preferredClientPixelHeight, self.preferredClientScaleFactor, self.preferredClientPhysWidthMm, self.preferredClientPhysHeightMm, self.explicitUserMaxWidth)
         }
         var targetID = selDispID != 0 ? selDispID : CGMainDisplayID()
         if config.virtualDisplayEnabled {
             let preset = config.virtualDisplayPreset
             let vdWidth: Int
             let vdHeight: Int
-            if preset == .auto && cw >= 1280 && ch >= 800 {
-                vdWidth = max(1280, min(3840, cw)) & ~1
-                vdHeight = max(800, min(2400, ch)) & ~1
+            let vdHiDPI: Bool
+            if preset == .auto && cw >= 1024 && ch >= 600 {
+                let geom = Self.computeVirtualDisplayGeometry(clientW: cw, clientH: ch, clientScale: cScale, userMaxW: userMaxW)
+                vdWidth = geom.width
+                vdHeight = geom.height
+                vdHiDPI = geom.hiDPI
             } else {
                 vdWidth = preset.width
                 vdHeight = preset.height
+                vdHiDPI = (vdWidth >= 2000)
             }
-            let vdHiDPI = (vdWidth >= 2000)
             let vid = virtualDisplay.enable(
                 withWidth: UInt(vdWidth),
                 height: UInt(vdHeight),
                 refreshRate: 60.0,
                 hiDPI: vdHiDPI,
+                physicalWidthMm: cPhysW,
+                physicalHeightMm: cPhysH,
                 name: "LanDesk Virtual"
             )
             if vid != 0 {
@@ -1111,14 +1186,17 @@ final class HostServer: @unchecked Sendable {
         guard shouldContinuePipeline(for: sess, generation: generation) else { return }
 
         do {
-            let dims = try await capture.start(displayID: targetID, fps: config.fps, maxWidth: config.maxCaptureWidth, audioEnabled: config.audioEnabled, showCursor: config.showRemoteCursor)
+            let showBurnedCursor = cursorPlaneActive ? false : config.showRemoteCursor
+            let effectiveMaxW = userMaxW > 0 ? userMaxW : 3840
+            let dims = try await capture.start(displayID: targetID, fps: config.fps, maxWidth: effectiveMaxW, audioEnabled: config.audioEnabled, showCursor: showBurnedCursor, preferBGRA: false)
             guard shouldContinuePipeline(for: sess, generation: generation) else {
                 HostLog.info("Pipeline superseded after capture.start (gen=\(generation), reason=\(reason)); stopping capture")
                 await capture.stop()
                 return
             }
             injector.activeDisplayID = capture.activeDisplayID
-            encoder.configure(width: dims.width, height: dims.height, fps: config.fps, bitrateMbps: config.bitrateMbps)
+            setHasFirstKeyframe(false)
+            encoder.configure(width: dims.width, height: dims.height, fps: config.fps, bitrateMbps: config.bitrateMbps, codec: activeVideoCodec, matchNativeTransferFunction: clientMetalCapable)
             sess.resetVideoFlowState()
             networkQueue.sync {
                 let tokenToSend = self.pendingIssuedTrustToken
@@ -1138,7 +1216,10 @@ final class HostServer: @unchecked Sendable {
             setPipelineReady(true)
             capture.requestImmediateFrame()
             encoder.forceKeyframe(reencodeLastFrame: false)
-            HostLog.info("Capture pipeline ready reason=\(reason) display=\(capture.activeDisplayID) dims=\(dims.width)x\(dims.height) fps=\(config.fps) mbps=\(config.bitrateMbps) vd=\(status.virtualDisplayActive)")
+            let mm = CGDisplayScreenSize(capture.activeDisplayID)
+            let diagIn = (mm.width * mm.width + mm.height * mm.height).squareRoot() / 25.4
+            let physDesc = String(format: "%.1f\"(%.0fx%.0fmm)", diagIn, mm.width, mm.height)
+            HostLog.info("Capture pipeline ready reason=\(reason) display=\(capture.activeDisplayID) dims=\(dims.width)x\(dims.height) phys=\(physDesc) fps=\(config.fps) mbps=\(config.bitrateMbps) vd=\(status.virtualDisplayActive)")
         } catch is CancellationError {
             HostLog.info("Capture pipeline cancelled (gen=\(generation), reason=\(reason))")
         } catch {
@@ -1190,6 +1271,10 @@ final class HostServer: @unchecked Sendable {
             "audioChannels": 2,
             "virtualDisplayActive": status.virtualDisplayActive,
             "showRemoteCursor": config.showRemoteCursor,
+            "cursorPlaneActive": cursorPlaneActive,
+            "videoCodec": activeVideoCodec.rawValue,
+            "audioCodec": audioCodecAACELD ? "aac-eld" : "pcm",
+            "dirtyTileActive": dirtyTileActive,
             "accessibilityGranted": AXIsProcessTrusted(),
             "screenLocked": lockSt.locked,
             "secureInput": lockSt.secureInput,
@@ -1197,6 +1282,12 @@ final class HostServer: @unchecked Sendable {
             "bitrateMbps": config.bitrateMbps,
             "tlsEncrypted": true
         ]
+        if audioCodecAACELD && !audioEncoder.magicCookie.isEmpty {
+            obj["audioCookie"] = audioEncoder.magicCookie.base64EncodedString()
+        }
+        if !activeFileToken.isEmpty {
+            obj["fileToken"] = activeFileToken
+        }
         if pendingApproval {
             obj["pendingApproval"] = true
         }
@@ -1270,13 +1361,32 @@ final class HostServer: @unchecked Sendable {
                 reconfigureMedia(reason: "setRemoteCursor:\(en)")
             }
         case "setResolution":
-            if let mw = obj["maxWidth"] as? Int, (mw == 1920 || mw == 2560 || mw == 2880 || mw == 3840) {
-                if mw != config.maxCaptureWidth {
-                    config.maxCaptureWidth = mw
-                    reconfigureMedia(reason: "setResolution:\(mw)")
+            if let mw = obj["maxWidth"] as? Int,
+               (mw == 0 || mw == 1280 || mw == 1440 || mw == 1920 || mw == 2560 || mw == 2880 || mw == 3840) {
+                if mw == 0 {
+                    explicitUserMaxWidth = 0
+                    config.maxCaptureWidth = 3840
+                    reconfigureMedia(reason: "setResolution:auto")
                 } else {
-                    HostLog.info("Ignored redundant setResolution:\(mw)")
+                    explicitUserMaxWidth = mw
+                    if mw != config.maxCaptureWidth || mw != capture.pixelWidth {
+                        config.maxCaptureWidth = mw
+                        reconfigureMedia(reason: "setResolution:\(mw)")
+                    } else {
+                        HostLog.info("Ignored redundant setResolution:\(mw)")
+                    }
                 }
+            }
+        case "setVideoCodec":
+            if let codec = obj["codec"] as? String, codec == "h264", activeVideoCodec != .h264 {
+                activeVideoCodec = .h264
+                reconfigureMedia(reason: "setVideoCodec:h264")
+            }
+        case "setMetalCapable":
+            if let capable = obj["enabled"] as? Bool, !capable, clientMetalCapable {
+                clientMetalCapable = false
+                dirtyTileActive = false
+                reconfigureMedia(reason: "metalFallback")
             }
         case "selectDisplay":
             if let rawID = obj["displayId"] as? NSNumber {
@@ -1289,11 +1399,9 @@ final class HostServer: @unchecked Sendable {
         case "setVideoTransport":
             if let mode = obj["mode"] as? String, mode == "tcp" {
                 udpStateLock.lock()
-                let connToClose = activeUdpConn
-                activeUdpConn = nil
                 udpTransportActive = false
                 udpStateLock.unlock()
-                connToClose?.cancel()
+                udpSocket.clearSession()
                 sendTransportModeControl(sess: sess, mode: "tcp")
                 if !selfTestMode {
                     capture.requestImmediateFrame()
@@ -1309,8 +1417,80 @@ final class HostServer: @unchecked Sendable {
                         ptr[i] = UInt8(i & 0xFF)
                     }
                 }
-                udpQueue.async { [weak self] in
-                    _ = self?.sendVideoFrameOverUDP(frameData: testData, isKey: true, tsMs: 777)
+                udpSocket.sendVideoFrame(frameData: testData, isKey: true, tsMs: 777, videoConfig: nil) { _ in }
+            }
+        case "selftestSendExtras":
+            if selfTestMode {
+                // 1. Send AAC-ELD audio frame over UDP
+                var pcm = Data(count: 2048)
+                pcm.withUnsafeMutableBytes { raw in
+                    if let ptr = raw.bindMemory(to: Int16.self).baseAddress {
+                        for i in 0..<512 {
+                            let v = Int16(sin(Double(i) * 0.05) * 12000.0)
+                            ptr[i * 2] = v
+                            ptr[i * 2 + 1] = v
+                        }
+                    }
+                }
+                if let aac = audioEncoder.encodeSyncForTest(pcm: pcm) {
+                    udpSocket.sendAudioAAC(seq: 1, aacData: aac, tsMs: 888) { _ in }
+                }
+                // 2. Send Cursor shape over TCP + cached CursorId over UDP
+                var ch = LDCursorHeader(
+                    cursorId: 0xDEADBEEF,
+                    width: 2,
+                    height: 2,
+                    hotX: 1,
+                    hotY: 1,
+                    visible: 1,
+                    scaleX10: 20,
+                    reserved: 0,
+                    lz4Len: 0
+                )
+                var rawRgba: [UInt8] = [
+                    255, 0, 0, 255,   0, 255, 0, 255,
+                    0, 0, 255, 255,   255, 255, 255, 255
+                ]
+                var lz4Out = [UInt8](repeating: 0, count: 64)
+                let csz = compression_encode_buffer(&lz4Out, lz4Out.count, &rawRgba, rawRgba.count, nil, COMPRESSION_LZ4)
+                if csz > 0 {
+                    ch.lz4Len = UInt32(csz)
+                    var cPkt = Data(count: Int(LD_CURSOR_HEADER_SIZE) + csz)
+                    cPkt.withUnsafeMutableBytes { raw in
+                        if let ptr = raw.bindMemory(to: UInt8.self).baseAddress {
+                            ld_write_cursor_header(ptr, &ch)
+                            memcpy(ptr.advanced(by: Int(LD_CURSOR_HEADER_SIZE)), lz4Out, csz)
+                        }
+                    }
+                    sess.send(type: UInt8(LDMsgCursorShape.rawValue), flags: 0, payload: cPkt, tsMs: 0, isVideoDelta: false)
+                }
+                // 3. Send LZ4 dirty tile over UDP
+                var tileRaw = [UInt8](repeating: 0, count: 16 * 16 * 4)
+                for i in 0..<(16 * 16) {
+                    tileRaw[i * 4 + 0] = 0x10
+                    tileRaw[i * 4 + 1] = 0x80
+                    tileRaw[i * 4 + 2] = 0xF0
+                    tileRaw[i * 4 + 3] = 0xFF
+                }
+                var tileLz4 = [UInt8](repeating: 0, count: tileRaw.count + 256)
+                let tcsz = compression_encode_buffer(&tileLz4, tileLz4.count, &tileRaw, tileRaw.count, nil, COMPRESSION_LZ4)
+                if tcsz > 0 {
+                    var th = LDDirtyTileHeader(x: 4, y: 8, width: 16, height: 16, flags: 1, reserved8: 0, reserved16: 0, rawLen: UInt32(tileRaw.count))
+                    var tPkt = Data(count: Int(LD_DIRTY_TILE_HEADER_SIZE) + tcsz)
+                    tPkt.withUnsafeMutableBytes { raw in
+                        if let ptr = raw.bindMemory(to: UInt8.self).baseAddress {
+                            ld_write_dirty_tile_header(ptr, &th)
+                            memcpy(ptr.advanced(by: Int(LD_DIRTY_TILE_HEADER_SIZE)), tileLz4, tcsz)
+                        }
+                    }
+                    udpSocket.sendDirtyTile(tileData: tPkt, isRefinement: true, tsMs: 999) { _ in }
+                }
+            }
+        case "selftestGetInputStats":
+            if selfTestMode {
+                let statsMsg: [String: Any] = ["event": "selftestStats", "recvInputEvents": recvInputEvents]
+                if let d = try? JSONSerialization.data(withJSONObject: statsMsg) {
+                    sess.send(type: UInt8(LDMsgControl.rawValue), flags: 0, payload: d, tsMs: 0, isVideoDelta: false)
                 }
             }
         default:
@@ -1345,8 +1525,10 @@ final class HostServer: @unchecked Sendable {
         func start() {
             connection.stateUpdateHandler = { [weak self] state in
                 switch state {
-                case .failed, .cancelled:
-                    self?.close()
+                case .failed(let err):
+                    self?.close(reason: "nw_failed:\(err)")
+                case .cancelled:
+                    self?.close(reason: "nw_cancelled")
                 default:
                     break
                 }
@@ -1355,10 +1537,13 @@ final class HostServer: @unchecked Sendable {
             readLoop()
         }
 
-        func close() {
+        func close(reason: String = "unspecified") {
             queue.async {
                 guard !self.closed else { return }
                 self.closed = true
+                if self.authenticated || reason != "host_stop" {
+                    HostLog.info("ClientSession closed auth=\(self.authenticated) reason=\(reason)")
+                }
                 self.connection.cancel()
                 self.onClose?()
             }
@@ -1424,8 +1609,8 @@ final class HostServer: @unchecked Sendable {
                             sess?.pendingVideoWrites = max(0, (sess?.pendingVideoWrites ?? 1) - 1)
                             sess?.pendingVideoBytes = max(0, (sess?.pendingVideoBytes ?? packetBytes) - packetBytes)
                         }
-                        if err != nil {
-                            sess?.close()
+                        if let err = err {
+                            sess?.close(reason: "send_error:\(err)")
                         }
                     }
                 })
@@ -1439,8 +1624,12 @@ final class HostServer: @unchecked Sendable {
                     self.recvBuffer.append(data)
                     self.drainPackets()
                 }
-                if isComplete || error != nil {
-                    self.close()
+                if let error = error {
+                    self.close(reason: "recv_error:\(error)")
+                    return
+                }
+                if isComplete {
+                    self.close(reason: "peer_eof")
                     return
                 }
                 self.readLoop()
@@ -1456,7 +1645,7 @@ final class HostServer: @unchecked Sendable {
                     return ld_read_header(base.advanced(by: recvOffset), &hdr)
                 }
                 if !valid {
-                    close()
+                    close(reason: "invalid_frame_header")
                     return
                 }
                 let totalLen = hdrLen + Int(hdr.length)

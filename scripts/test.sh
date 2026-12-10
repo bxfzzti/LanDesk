@@ -50,10 +50,12 @@ clang -fobjc-arc -O2 -Wall -Wno-unused-parameter -isysroot "$SDK" -arch arm64 -m
   "$ROOT_DIR/Client/LDLogger.m" \
   "$ROOT_DIR/Client/LDUDPAssembler.m" \
   "$ROOT_DIR/Client/LDNetworkClient.m" \
+  "$ROOT_DIR/Client/LDMetalRenderer.m" \
   "$ROOT_DIR/Client/LDVideoView.m" \
   "$ROOT_DIR/Client/LDAudioPlayer.m" \
-  -framework Cocoa -framework Network -framework Security -framework AVFoundation \
-  -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface -framework QuartzCore \
+  -framework Cocoa -framework Network -framework Security -framework AVFoundation -framework AudioToolbox \
+  -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface -framework QuartzCore -framework Metal \
+  -lcompression \
   -o "$BUILD_DIR/LoopbackTest"
 
 TEST_PIN="592831"

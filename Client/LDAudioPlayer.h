@@ -2,6 +2,8 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+@class AVAudioPCMBuffer;
+
 @interface LDAudioPlayer : NSObject
 
 @property (nonatomic, assign) BOOL muted;
@@ -9,6 +11,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)start;
 - (void)stop;
 - (void)enqueueInt16StereoPCM:(NSData *)pcmData;
+- (void)configureAACELDWithMagicCookie:(NSData *)cookie;
+- (void)enqueueAACELDFrame:(NSData *)aacData sequence:(uint16_t)seq;
+- (nullable AVAudioPCMBuffer *)decodeAACELDFrameForTest:(NSData *)aacData;
 
 @end
 

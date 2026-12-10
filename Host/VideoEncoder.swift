@@ -3,6 +3,11 @@ import VideoToolbox
 import CoreMedia
 import CoreVideo
 
+enum VideoCodecMode: String {
+    case h264 = "h264"
+    case hevc = "hevc"
+}
+
 final class VideoEncoder {
     private var session: VTCompressionSession?
     private let queue = DispatchQueue(label: "com.landesk.videoencoder")
@@ -10,6 +15,8 @@ final class VideoEncoder {
     private var height: Int32 = 0
     private var fps: Int = 60
     private var bitrateMbps: Int = 20
+    private(set) var codecMode: VideoCodecMode = .h264
+    private var matchNativeTransferFunction: Bool = false
     private var forceNextKeyframe = true
     private var lastConfigData: Data?
     private let configLock = NSLock()
@@ -22,14 +29,14 @@ final class VideoEncoder {
     var onConfig: ((Data) -> Void)?
     var onFrame: ((Data, Bool, UInt32) -> Void)?
 
-    func configure(width: Int, height: Int, fps: Int, bitrateMbps: Int) {
+    func configure(width: Int, height: Int, fps: Int, bitrateMbps: Int, codec: VideoCodecMode = .h264, matchNativeTransferFunction: Bool = false) {
         queue.sync {
             let w = Int32(width)
             let h = Int32(height)
             self.configLock.lock()
             self.lastConfigData = nil
             self.configLock.unlock()
-            if self.session != nil && self.width == w && self.height == h {
+            if self.session != nil && self.width == w && self.height == h && self.codecMode == codec && self.matchNativeTransferFunction == matchNativeTransferFunction {
                 let fpsChanged = (self.fps != fps)
                 self.fps = fps
                 self.bitrateMbps = bitrateMbps
@@ -48,6 +55,8 @@ final class VideoEncoder {
             self.height = h
             self.fps = fps
             self.bitrateMbps = bitrateMbps
+            self.codecMode = codec
+            self.matchNativeTransferFunction = matchNativeTransferFunction
             self.forceNextKeyframe = true
             self.createSessionLocked()
         }
@@ -171,11 +180,12 @@ final class VideoEncoder {
             enc.handleEncodedSample(sbuf, tsMs: frameCtx.tsMs)
         }
 
+        let cmCodec: CMVideoCodecType = (codecMode == .hevc) ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
         let status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
             width: width,
             height: height,
-            codecType: kCMVideoCodecType_H264,
+            codecType: cmCodec,
             encoderSpecification: encoderSpec as CFDictionary,
             imageBufferAttributes: nil,
             compressedDataAllocator: nil,
@@ -184,7 +194,7 @@ final class VideoEncoder {
             compressionSessionOut: &outSession
         )
         guard status == noErr, let sess = outSession else {
-            HostLog.error("VideoEncoder VTCompressionSessionCreate(\(width)x\(height) @\(fps)) failed: \(status)")
+            HostLog.error("VideoEncoder VTCompressionSessionCreate(\(width)x\(height) @\(fps) \(codecMode.rawValue)) failed: \(status)")
             return
         }
 
@@ -192,12 +202,19 @@ final class VideoEncoder {
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_sRGB)
+        let transferFn = matchNativeTransferFunction
+            ? kCVImageBufferTransferFunction_ITU_R_709_2
+            : kCVImageBufferTransferFunction_sRGB
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_TransferFunction, value: transferFn)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 5))
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 5.0))
+        if codecMode == .hevc {
+            VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+        } else {
+            VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+            VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
+        }
+        // Infinite GOP: keyframes only on connect, reconfigure, or explicit PLI
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: 0))
         self.session = sess
         applyRatePropertiesLocked()
         let prepStatus = VTCompressionSessionPrepareToEncodeFrames(sess)
@@ -221,7 +238,7 @@ final class VideoEncoder {
         let isKeyframe = !notSync
 
         if isKeyframe, let fmt = CMSampleBufferGetFormatDescription(sampleBuffer),
-           let cfg = Self.extractParameterSets(fmt) {
+           let cfg = Self.extractParameterSets(fmt, codec: codecMode) {
             configLock.lock()
             let shouldEmit = (cfg != lastConfigData)
             if shouldEmit {
@@ -243,7 +260,44 @@ final class VideoEncoder {
         onFrame?(data, isKeyframe, tsMs)
     }
 
-    private static func extractParameterSets(_ fmt: CMFormatDescription) -> Data? {
+    private static func extractParameterSets(_ fmt: CMFormatDescription, codec: VideoCodecMode) -> Data? {
+        if codec == .hevc {
+            var vpsPtr: UnsafePointer<UInt8>?
+            var vpsSize: Int = 0
+            var count: Int = 0
+            guard CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                fmt, parameterSetIndex: 0, parameterSetPointerOut: &vpsPtr, parameterSetSizeOut: &vpsSize,
+                parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil
+            ) == noErr, let vps = vpsPtr, count >= 3 else { return nil }
+
+            var spsPtr: UnsafePointer<UInt8>?
+            var spsSize: Int = 0
+            guard CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                fmt, parameterSetIndex: 1, parameterSetPointerOut: &spsPtr, parameterSetSizeOut: &spsSize,
+                parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil
+            ) == noErr, let sps = spsPtr else { return nil }
+
+            var ppsPtr: UnsafePointer<UInt8>?
+            var ppsSize: Int = 0
+            guard CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                fmt, parameterSetIndex: 2, parameterSetPointerOut: &ppsPtr, parameterSetSizeOut: &ppsSize,
+                parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil
+            ) == noErr, let pps = ppsPtr else { return nil }
+
+            var out = Data(capacity: 7 + vpsSize + spsSize + ppsSize)
+            out.append(0x02) // HEVC marker
+            var vLenBE = UInt16(vpsSize).bigEndian
+            var sLenBE = UInt16(spsSize).bigEndian
+            var pLenBE = UInt16(ppsSize).bigEndian
+            out.append(Data(bytes: &vLenBE, count: 2))
+            out.append(vps, count: vpsSize)
+            out.append(Data(bytes: &sLenBE, count: 2))
+            out.append(sps, count: spsSize)
+            out.append(Data(bytes: &pLenBE, count: 2))
+            out.append(pps, count: ppsSize)
+            return out
+        }
+
         var spsPtr: UnsafePointer<UInt8>?
         var spsSize: Int = 0
         var count: Int = 0

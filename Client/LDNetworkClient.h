@@ -16,8 +16,12 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) BOOL usingUDPTransport;
 @property (nonatomic, readonly) uint64_t udpFecRecovered;
 @property (nonatomic, readonly) uint64_t udpDroppedFrames;
+@property (nonatomic, readonly) uint64_t dirtyTilesReceived;
 @property (nonatomic, assign) int clientPixelWidth;
 @property (nonatomic, assign) int clientPixelHeight;
+@property (nonatomic, assign) double clientScaleFactor;
+@property (nonatomic, assign) double clientPhysicalWidthMm;
+@property (nonatomic, assign) double clientPhysicalHeightMm;
 @property (nonatomic, assign) int requestedMaxCaptureWidth;
 @property (nonatomic, assign) BOOL trustThisDevice;
 
@@ -27,6 +31,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) void (^onVideoConfig)(NSData *configData);
 @property (nonatomic, copy, nullable) void (^onVideoFrame)(NSData *frameData, BOOL isKeyframe, uint32_t tsMs);
 @property (nonatomic, copy, nullable) void (^onAudioPCM)(NSData *pcmData, uint32_t tsMs);
+@property (nonatomic, copy, nullable) void (^onAudioAAC)(NSData *aacFrame, uint16_t seq);
+@property (nonatomic, copy, nullable) void (^onCursorShape)(uint32_t cursorId, uint16_t width, uint16_t height, uint16_t hotX, uint16_t hotY, BOOL visible, float scale, NSData * _Nullable rgbaData);
+@property (nonatomic, copy, nullable) void (^onDirtyTile)(uint16_t x, uint16_t y, uint16_t width, uint16_t height, BOOL isRefinement, NSData *bgraData);
 @property (nonatomic, copy, nullable) void (^onClipboard)(uint8_t kind, NSData *content);
 @property (nonatomic, copy, nullable) void (^onLatencyMs)(double rttMs);
 @property (nonatomic, copy, nullable) void (^onControlJSON)(NSDictionary *obj);

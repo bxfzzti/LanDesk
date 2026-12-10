@@ -17,7 +17,9 @@ enum {
     LD_HEADER_SIZE = 12,
     LD_MAX_PAYLOAD = 67108864, /* 64 MB */
     LD_MOUSE_PAYLOAD_SIZE = 24,
-    LD_KEY_PAYLOAD_SIZE = 12
+    LD_KEY_PAYLOAD_SIZE = 12,
+    LD_CURSOR_HEADER_SIZE = 20,
+    LD_DIRTY_TILE_HEADER_SIZE = 16
 };
 
 #define LD_BONJOUR_TYPE     "_landesk._tcp"
@@ -31,6 +33,7 @@ typedef enum {
     LDMsgVideoConfig = 0x03,
     LDMsgVideoFrame  = 0x04,
     LDMsgAudioPCM    = 0x05,
+    LDMsgAudioAAC    = 0x06,
 
     LDMsgMouseEvent  = 0x10,
     LDMsgKeyEvent    = 0x11,
@@ -38,6 +41,8 @@ typedef enum {
     LDMsgControl     = 0x13,
     LDMsgPing        = 0x14,
     LDMsgPong        = 0x15,
+    LDMsgCursorShape = 0x16,
+    LDMsgDirtyTile   = 0x17,
 
     LDMsgFileBegin   = 0x20,
     LDMsgFileChunk   = 0x21,
@@ -95,6 +100,29 @@ typedef struct {
     uint16_t keyCode;
     uint64_t modifiers;
 } LDKeyPayload;
+
+typedef struct {
+    uint32_t cursorId;
+    uint16_t width;
+    uint16_t height;
+    uint16_t hotX;
+    uint16_t hotY;
+    uint8_t  visible;
+    uint8_t  scaleX10;
+    uint16_t reserved;
+    uint32_t lz4Len;
+} LDCursorHeader;
+
+typedef struct {
+    uint16_t x;
+    uint16_t y;
+    uint16_t width;
+    uint16_t height;
+    uint8_t  flags;
+    uint8_t  reserved8;
+    uint16_t reserved16;
+    uint32_t rawLen;
+} LDDirtyTileHeader;
 
 static inline void ld_put_u16(uint8_t *dst, uint16_t v) {
     dst[0] = (uint8_t)((v >> 8) & 0xFF);
@@ -208,6 +236,58 @@ static inline bool ld_read_key(const uint8_t *buf, size_t len, LDKeyPayload *out
     out->isRepeat = buf[1];
     out->keyCode = ld_get_u16(buf + 2);
     out->modifiers = ld_get_u64(buf + 4);
+    return true;
+}
+
+/* 20-byte cursor header */
+static inline void ld_write_cursor_header(uint8_t *buf, const LDCursorHeader *h) {
+    ld_put_u32(buf + 0, h->cursorId);
+    ld_put_u16(buf + 4, h->width);
+    ld_put_u16(buf + 6, h->height);
+    ld_put_u16(buf + 8, h->hotX);
+    ld_put_u16(buf + 10, h->hotY);
+    buf[12] = h->visible;
+    buf[13] = h->scaleX10;
+    ld_put_u16(buf + 14, h->reserved);
+    ld_put_u32(buf + 16, h->lz4Len);
+}
+
+static inline bool ld_read_cursor_header(const uint8_t *buf, size_t len, LDCursorHeader *out) {
+    if (!buf || !out || len < LD_CURSOR_HEADER_SIZE) return false;
+    out->cursorId = ld_get_u32(buf + 0);
+    out->width = ld_get_u16(buf + 4);
+    out->height = ld_get_u16(buf + 6);
+    out->hotX = ld_get_u16(buf + 8);
+    out->hotY = ld_get_u16(buf + 10);
+    out->visible = buf[12];
+    out->scaleX10 = buf[13];
+    out->reserved = ld_get_u16(buf + 14);
+    out->lz4Len = ld_get_u32(buf + 16);
+    return true;
+}
+
+/* 16-byte dirty tile header */
+static inline void ld_write_dirty_tile_header(uint8_t *buf, const LDDirtyTileHeader *h) {
+    ld_put_u16(buf + 0, h->x);
+    ld_put_u16(buf + 2, h->y);
+    ld_put_u16(buf + 4, h->width);
+    ld_put_u16(buf + 6, h->height);
+    buf[8] = h->flags;
+    buf[9] = h->reserved8;
+    ld_put_u16(buf + 10, h->reserved16);
+    ld_put_u32(buf + 12, h->rawLen);
+}
+
+static inline bool ld_read_dirty_tile_header(const uint8_t *buf, size_t len, LDDirtyTileHeader *out) {
+    if (!buf || !out || len < LD_DIRTY_TILE_HEADER_SIZE) return false;
+    out->x = ld_get_u16(buf + 0);
+    out->y = ld_get_u16(buf + 2);
+    out->width = ld_get_u16(buf + 4);
+    out->height = ld_get_u16(buf + 6);
+    out->flags = buf[8];
+    out->reserved8 = buf[9];
+    out->reserved16 = ld_get_u16(buf + 10);
+    out->rawLen = ld_get_u32(buf + 12);
     return true;
 }
 

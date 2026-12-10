@@ -64,10 +64,27 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastEncodedFrameAtNs: UInt64 = 0
     private var configuredFps: Int = 60
     private var forceNextFrame: Bool = false
+    private var activeFilter: SCContentFilter?
+    private var activeShowsCursor: Bool = false
+    private var activeScalesToFit: Bool = false
 
-    var onVideoFrame: ((CVPixelBuffer, CMTime, UInt32) -> Void)?
+    var onVideoFrame: ((CVPixelBuffer, CMTime, UInt32, [CGRect]) -> Void)?
     var onAudioPCM: ((Data, UInt32) -> Void)?
     var onError: ((String) -> Void)?
+
+    private func setActiveFilter(_ filter: SCContentFilter, showCursor: Bool, scalesToFit: Bool) {
+        pacingLock.lock()
+        self.activeFilter = filter
+        self.activeShowsCursor = showCursor
+        self.activeScalesToFit = scalesToFit
+        pacingLock.unlock()
+    }
+
+    private func clearActiveFilter() {
+        pacingLock.lock()
+        self.activeFilter = nil
+        pacingLock.unlock()
+    }
 
     private func resetPacingState(fps: Int) {
         pacingLock.lock()
@@ -134,7 +151,7 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         return UInt32(truncatingIfNeeded: elapsed)
     }
 
-    func start(displayID: CGDirectDisplayID, fps: Int, maxWidth: Int, audioEnabled: Bool, showCursor: Bool) async throws -> (width: Int, height: Int, scale: Double) {
+    func start(displayID: CGDirectDisplayID, fps: Int, maxWidth: Int, audioEnabled: Bool, showCursor: Bool, preferBGRA: Bool = false) async throws -> (width: Int, height: Int, scale: Double) {
         await stop()
 
         let pickDisplay: (SCShareableContent) -> SCDisplay? = { content in
@@ -178,7 +195,7 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         let rawPxW = mode?.pixelWidth ?? logW
         let rawPxH = mode?.pixelHeight ?? logH
 
-        let capLimit = max(1280, min(3840, maxWidth))
+        let capLimit = max(1024, min(3840, maxWidth))
         var capW = rawPxW
         var capH = rawPxH
         if capW > capLimit {
@@ -197,14 +214,15 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         self.scaleFactor = Double(capW) / Double(logW)
 
         let filter = SCContentFilter(display: display, excludingWindows: [])
+        let scalesToFit = (capW != rawPxW || capH != rawPxH)
         let config = SCStreamConfiguration()
         config.width = capW
         config.height = capH
         config.minimumFrameInterval = CMTime(value: 1, timescale: Int32(max(15, min(120, fps))))
-        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        config.pixelFormat = preferBGRA ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         config.colorSpaceName = CGColorSpace.sRGB
         if #available(macOS 14.0, *) {
-            config.scalesToFit = (capW != rawPxW || capH != rawPxH)
+            config.scalesToFit = scalesToFit
         }
         config.queueDepth = 5
         config.showsCursor = showCursor
@@ -227,11 +245,44 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         self.stream = newStream
         self.silentAudioStreak = 0
+        setActiveFilter(filter, showCursor: showCursor, scalesToFit: scalesToFit)
         resetPacingState(fps: fps)
         return (capW, capH, self.scaleFactor)
     }
 
+    func captureOneShotBGRA(completion: @escaping (CVPixelBuffer?) -> Void) {
+        pacingLock.lock()
+        let filter = activeFilter
+        let w = pixelWidth
+        let h = pixelHeight
+        let cur = activeShowsCursor
+        let fit = activeScalesToFit
+        pacingLock.unlock()
+
+        guard let filter = filter, w > 0, h > 0 else {
+            completion(nil)
+            return
+        }
+        let cfg = SCStreamConfiguration()
+        cfg.width = w
+        cfg.height = h
+        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        cfg.colorSpaceName = CGColorSpace.sRGB
+        cfg.showsCursor = cur
+        if #available(macOS 14.0, *) {
+            cfg.scalesToFit = fit
+        }
+        SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: cfg) { sb, _ in
+            guard let sb = sb, let pb = CMSampleBufferGetImageBuffer(sb) else {
+                completion(nil)
+                return
+            }
+            completion(pb)
+        }
+    }
+
     func stop() async {
+        clearActiveFilter()
         guard let s = stream else { return }
         stream = nil
         try? await s.stopCapture()
@@ -274,8 +325,21 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
             }
 
+            var extractedDirty: [CGRect] = []
+            if let dirtyRaw = info[.dirtyRects] as? [Any], !dirtyRaw.isEmpty {
+                extractedDirty.reserveCapacity(dirtyRaw.count)
+                for item in dirtyRaw {
+                    if let dict = item as? NSDictionary,
+                       let r = CGRect(dictionaryRepresentation: dict as CFDictionary) {
+                        extractedDirty.append(r)
+                    } else if let val = item as? NSValue {
+                        extractedDirty.append(val.rectValue)
+                    }
+                }
+            }
+
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-            onVideoFrame?(pb, pts, currentTimestampMs())
+            onVideoFrame?(pb, pts, currentTimestampMs(), extractedDirty)
         } else if outputType == .audio {
             handleAudioBuffer(sampleBuffer)
         }

@@ -9,11 +9,20 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (BOOL)isSupported;
 
-/// Creates (or replaces) a HiDPI 16:10 virtual display and returns its CGDirectDisplayID (0 on failure).
+/// Creates (or replaces) a HiDPI virtual display and returns its CGDirectDisplayID (0 on failure).
 - (CGDirectDisplayID)enableWithWidth:(NSUInteger)width
                               height:(NSUInteger)height
                          refreshRate:(double)refreshRate
                                hiDPI:(BOOL)hiDPI
+                                name:(NSString *)name;
+
+/// Creates (or replaces) a virtual display with explicit physical dimensions in millimeters (<= 0 falls back to PPI heuristic).
+- (CGDirectDisplayID)enableWithWidth:(NSUInteger)width
+                              height:(NSUInteger)height
+                         refreshRate:(double)refreshRate
+                               hiDPI:(BOOL)hiDPI
+                     physicalWidthMm:(double)physicalWidthMm
+                    physicalHeightMm:(double)physicalHeightMm
                                 name:(NSString *)name;
 
 /// Tears down the active virtual display cleanly.

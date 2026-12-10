@@ -1,10 +1,146 @@
 #import "LDAppDelegate.h"
 #import "LDLogger.h"
 #import "LDNetworkClient.h"
+#import "LDMetalRenderer.h"
 #import "LDVideoView.h"
 #import "LDAudioPlayer.h"
 #import "LDShortcutGrabber.h"
 #import "LDClipboardSync.h"
+#import <VideoToolbox/VideoToolbox.h>
+
+@interface LDHudPillView : NSVisualEffectView
+@property (nonatomic, copy, nullable) void (^onClick)(void);
+@property (nonatomic, copy, nullable) void (^onMoved)(CGPoint normPos);
+- (void)updateCompactFps:(int)fps expanded:(BOOL)expanded;
+@end
+
+@interface LDHudPillView ()
+@property (nonatomic, strong) NSTextField *pillLabel;
+@property (nonatomic, strong, nullable) NSTrackingArea *pillTrackingArea;
+@property (nonatomic, assign) NSPoint dragStartInSuper;
+@property (nonatomic, assign) NSPoint startOrigin;
+@property (nonatomic, assign) BOOL didDrag;
+@property (nonatomic, assign) BOOL hovered;
+@property (nonatomic, assign) BOOL isExpandedState;
+@end
+
+@implementation LDHudPillView
+
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        self.material = NSVisualEffectMaterialHUDWindow;
+        self.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+        self.state = NSVisualEffectStateActive;
+        self.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        self.wantsLayer = YES;
+        self.layer.cornerRadius = 12.0;
+        self.layer.masksToBounds = YES;
+        self.layer.borderWidth = 0.5;
+        self.layer.borderColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.22].CGColor;
+        self.alphaValue = 0.38;
+
+        _pillLabel = [NSTextField labelWithString:@"⚡ 工具栏 ▾"];
+        _pillLabel.font = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightMedium];
+        _pillLabel.textColor = NSColor.whiteColor;
+        _pillLabel.alignment = NSTextAlignmentCenter;
+        _pillLabel.frame = NSMakeRect(4, 3, MAX(20.0, frameRect.size.width - 8), 16);
+        _pillLabel.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin | NSViewMaxYMargin;
+        [self addSubview:_pillLabel];
+    }
+    return self;
+}
+
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    return YES;
+}
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (self.pillTrackingArea) {
+        [self removeTrackingArea:self.pillTrackingArea];
+    }
+    NSTrackingAreaOptions opts = NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect;
+    self.pillTrackingArea = [[NSTrackingArea alloc] initWithRect:self.bounds options:opts owner:self userInfo:nil];
+    [self addTrackingArea:self.pillTrackingArea];
+}
+
+- (void)refreshAlpha {
+    self.alphaValue = (self.hovered || self.isExpandedState) ? 0.95 : 0.38;
+}
+
+- (void)updateCompactFps:(int)fps expanded:(BOOL)expanded {
+    self.isExpandedState = expanded;
+    [self refreshAlpha];
+    NSString *arrow = expanded ? @"▴" : @"▾";
+    if (fps > 0) {
+        self.pillLabel.stringValue = [NSString stringWithFormat:@"● %df %@", fps, arrow];
+    } else {
+        self.pillLabel.stringValue = [NSString stringWithFormat:@"⚡ 工具栏 %@", arrow];
+    }
+}
+
+- (void)mouseEntered:(NSEvent *)event {
+    self.hovered = YES;
+    [self refreshAlpha];
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    self.hovered = NO;
+    [self refreshAlpha];
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    if (!self.superview) return;
+    self.dragStartInSuper = [self.superview convertPoint:event.locationInWindow fromView:nil];
+    self.startOrigin = self.frame.origin;
+    self.didDrag = NO;
+    self.alphaValue = 0.95;
+}
+
+- (void)mouseDragged:(NSEvent *)event {
+    if (!self.superview) return;
+    NSPoint cur = [self.superview convertPoint:event.locationInWindow fromView:nil];
+    CGFloat dx = cur.x - self.dragStartInSuper.x;
+    CGFloat dy = cur.y - self.dragStartInSuper.y;
+    if (!self.didDrag && fabs(dx) < 4.0 && fabs(dy) < 4.0) {
+        return;
+    }
+    self.didDrag = YES;
+
+    NSRect sb = self.superview.bounds;
+    NSSize sz = self.frame.size;
+    CGFloat margin = 8.0;
+    CGFloat minX = margin;
+    CGFloat maxX = MAX(minX, sb.size.width - sz.width - margin);
+    CGFloat minY = margin;
+    CGFloat maxY = MAX(minY, sb.size.height - sz.height - margin);
+    CGFloat nx = MIN(maxX, MAX(minX, self.startOrigin.x + dx));
+    CGFloat ny = MIN(maxY, MAX(minY, self.startOrigin.y + dy));
+    [self setFrameOrigin:NSMakePoint(nx, ny)];
+}
+
+- (void)mouseUp:(NSEvent *)event {
+    [self refreshAlpha];
+    if (self.didDrag && self.superview) {
+        NSRect sb = self.superview.bounds;
+        NSSize sz = self.frame.size;
+        CGFloat margin = 8.0;
+        CGFloat spanX = MAX(1.0, sb.size.width - sz.width - margin * 2.0);
+        CGFloat spanY = MAX(1.0, sb.size.height - sz.height - margin * 2.0);
+        CGFloat normX = MIN(1.0, MAX(0.0, (self.frame.origin.x - margin) / spanX));
+        CGFloat normY = MIN(1.0, MAX(0.0, (self.frame.origin.y - margin) / spanY));
+        if (self.onMoved) {
+            self.onMoved(CGPointMake(normX, normY));
+        }
+        return;
+    }
+    if (self.onClick) {
+        self.onClick();
+    }
+}
+
+@end
 
 @interface LDAppDelegate () <NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate>
 
@@ -46,8 +182,15 @@
 @property (nonatomic, strong) NSButton *hudClipboardBtn;
 @property (nonatomic, strong) NSButton *hudCursorBtn;
 @property (nonatomic, strong) NSTextField *toastLabel;
+@property (nonatomic, strong) LDHudPillView *hudPill;
+@property (nonatomic, strong) NSLayoutConstraint *hudBarTopConstraint;
+@property (nonatomic, strong) NSLayoutConstraint *hudBarBottomConstraint;
+@property (nonatomic, strong) NSLayoutConstraint *toastBottomConstraint;
 @property (nonatomic, strong) NSTimer *hudHideTimer;
 @property (nonatomic, strong) NSTimer *toastHideTimer;
+@property (nonatomic, assign) BOOL hudExpanded;
+@property (nonatomic, assign) CGFloat hudPillNormX;
+@property (nonatomic, assign) CGFloat hudPillNormY;
 
 // Telemetry state
 @property (nonatomic, copy) NSString *remoteHostName;
@@ -60,12 +203,15 @@
 @property (nonatomic, assign) BOOL sessionVirtualDisplay;
 @property (nonatomic, assign) BOOL sessionClipboardOn;
 @property (nonatomic, assign) BOOL sessionRemoteCursor;
+@property (nonatomic, assign) BOOL sessionCursorPlane;
+@property (nonatomic, copy) NSString *sessionCodec;
 @property (nonatomic, assign) BOOL sessionFillScreen;
 @property (nonatomic, assign) BOOL sessionCoolMode;
 @property (nonatomic, assign) int sessionFps;
 @property (nonatomic, assign) BOOL remoteScreenLocked;
 @property (nonatomic, assign) BOOL remoteSecureInput;
 @property (nonatomic, assign) BOOL autoCoolAppliedForSW;
+@property (nonatomic, assign) BOOL autoHevcFallbackSent;
 @property (nonatomic, strong, nullable) NSData *pendingVideoConfig;
 @property (nonatomic, assign) int heartbeatTicks;
 
@@ -91,8 +237,10 @@ static NSString *const kPrefFpsIdx      = @"ld.client.fpsIdx";
 static NSString *const kPrefAudioOn     = @"ld.client.audioOn";
 static NSString *const kPrefAutoFull    = @"ld.client.autoFullScreen";
 static NSString *const kPrefFillScreen  = @"ld.client.fillScreen";
-static NSString *const kPrefTrustDevice = @"ld.client.trustDevice";
-static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
+static NSString *const kPrefTrustDevice  = @"ld.client.trustDevice";
+static NSString *const kPrefCoolMode     = @"ld.client.coolMode";
+static NSString *const kPrefHudPillNormX = @"ld.client.hudPillNormX";
+static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
 
 @implementation LDAppDelegate
 
@@ -134,7 +282,7 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
     [appMenu addItemWithTitle:@"退出 LanDesk" action:@selector(terminate:) keyEquivalent:@"q"];
     [appMenuItem setSubmenu:appMenu];
 
-    // Add standard Edit menu so Cmd+V works smoothly in PIN / IP inputs
+    // Add Edit and View menus (Cmd+V in inputs, Ctrl+Opt+Cmd+H to toggle HUD)
     NSMenuItem *editItem = [[NSMenuItem alloc] initWithTitle:@"编辑" action:nil keyEquivalent:@""];
     [menubar addItem:editItem];
     NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"编辑"];
@@ -142,6 +290,16 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
     [editMenu addItemWithTitle:@"粘贴" action:@selector(paste:) keyEquivalent:@"v"];
     [editMenu addItemWithTitle:@"全选" action:@selector(selectAll:) keyEquivalent:@"a"];
     [editItem setSubmenu:editMenu];
+
+    NSMenuItem *viewItem = [[NSMenuItem alloc] initWithTitle:@"视图" action:nil keyEquivalent:@""];
+    [menubar addItem:viewItem];
+    NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"视图"];
+    NSMenuItem *hudItem = [[NSMenuItem alloc] initWithTitle:@"显示/隐藏悬浮工具栏"
+                                                     action:@selector(toggleHudBar)
+                                              keyEquivalent:@"h"];
+    hudItem.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagCommand;
+    [viewMenu addItem:hudItem];
+    [viewItem setSubmenu:viewMenu];
 
     [NSApp setMainMenu:menubar];
 }
@@ -192,6 +350,15 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
         CGFloat sh = MAX(480.0, [info[@"screenHeight"] doubleValue]);
         self.sessionVirtualDisplay = [info[@"virtualDisplayActive"] boolValue];
         self.sessionRemoteCursor = info[@"showRemoteCursor"] ? [info[@"showRemoteCursor"] boolValue] : NO;
+        self.sessionCursorPlane = [info[@"cursorPlaneActive"] boolValue];
+        self.sessionCodec = [info[@"videoCodec"] isKindOfClass:NSString.class] ? [info[@"videoCodec"] uppercaseString] : @"H264";
+        NSString *cookieB64 = [info[@"audioCookie"] isKindOfClass:NSString.class] ? info[@"audioCookie"] : nil;
+        if (cookieB64.length > 0) {
+            NSData *cookieData = [[NSData alloc] initWithBase64EncodedString:cookieB64 options:0];
+            if (cookieData.length > 0) {
+                [self.audioPlayer configureAACELDWithMagicCookie:cookieData];
+            }
+        }
         self.sessionFps = ([info[@"fps"] intValue] == 30) ? 30 : 60;
         self.remoteScreenLocked = [info[@"screenLocked"] boolValue];
         self.remoteSecureInput = [info[@"secureInput"] boolValue];
@@ -200,7 +367,9 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
         BOOL alreadyInSession = (self.sessionWindow != nil && self.sessionWindow.isVisible);
         if (alreadyInSession) {
             self.videoView.remoteResolution = CGSizeMake(sw, sh);
-            self.videoView.hideLocalCursor = self.sessionRemoteCursor;
+            self.videoView.cursorPlaneActive = self.sessionCursorPlane;
+            self.videoView.hideLocalCursor = self.sessionCursorPlane ? NO : self.sessionRemoteCursor;
+            [self syncHudResPopupForWidth:sw];
             [self refreshHudButtons];
             [self updateTelemetryText];
             if (err.length > 0) {
@@ -214,7 +383,7 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
         [self openSessionWindowWithResolution:CGSizeMake(sw, sh)];
         if (self.sessionCoolMode) {
             self.sessionFps = 30;
-            [self.hudResPopup selectItemAtIndex:0];
+            [self.hudResPopup selectItemAtIndex:1];
             [self.hudBitratePopup selectItemAtIndex:0];
             if (sw > 1920.0) {
                 [self.network sendControlJSON:@{@"cmd": @"setResolution", @"maxWidth": @1920}];
@@ -228,27 +397,42 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
         } else if (self.remoteScreenLocked) {
             [self showToast:@"🔒 被控端当前处于锁屏界面（若无法直接输密码，需先在本机/被控端解锁，或运行 LoginWindow 安装脚本）" duration:6.0];
         } else {
-            [self showToast:[NSString stringWithFormat:@"已连接 %@（%d×%d · 🔒 TLS 加密 · 移至顶部可唤出工具栏）", self.remoteHostName, (int)sw, (int)sh] duration:3.5];
+            [self showToast:[NSString stringWithFormat:@"已连接 %@（%d×%d · 🔒 TLS · 点右下角浮标或按 ⌃⌥⌘H 调出工具栏）", self.remoteHostName, (int)sw, (int)sh] duration:4.0];
         }
     };
 
     self.network.onDisconnected = ^(NSString *reason) {
         __strong typeof(weakSelf) self = weakSelf;
         if (!self) return;
-        if (!self.userInitiatedDisconnect && self.sessionWasEstablished && self.reconnectAttempts < 3) {
+        if (!self.userInitiatedDisconnect && self.sessionWasEstablished && self.reconnectAttempts < 6) {
+            static const double kDelays[6] = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+            double delay = kDelays[self.reconnectAttempts];
             self.reconnectAttempts += 1;
             int attempt = self.reconnectAttempts;
-            [self showToast:[NSString stringWithFormat:@"网络波动，正在自动重连 (%d/3)...", attempt] duration:2.5];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            LDLogInfo(@"Auto-reconnect scheduled (%d/6) in %.0fs reason=%@", attempt, delay, reason ?: @"none");
+            [self showToast:[NSString stringWithFormat:@"网络波动，%.0f秒后自动重连 (%d/6)...", delay, attempt] duration:delay + 0.5];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 if (self.userInitiatedDisconnect) return;
                 [self updateClientBackingResolution];
                 self.network.requestedMaxCaptureWidth = self.sessionCoolMode ? 1920 : 0;
                 if (self.lastManualHost.length > 0) {
                     [self.network connectToHost:self.lastManualHost port:self.lastManualPort pin:self.lastPin bitrateMbps:self.lastBitrateMbps fps:self.lastFps audioEnabled:self.lastAudioOn];
-                } else if (self.lastEndpoint != nil) {
-                    [self.network connectToEndpoint:self.lastEndpoint pin:self.lastPin bitrateMbps:self.lastBitrateMbps fps:self.lastFps audioEnabled:self.lastAudioOn];
                 } else {
-                    [self teardownSessionAndShowLauncherWithMessage:reason ?: @"连接已断开"];
+                    nw_endpoint_t targetEp = self.lastEndpoint;
+                    if (self.remoteHostName.length > 0) {
+                        for (LDDiscoveredHost *dh in self.discoveredHosts) {
+                            if ([dh.name isEqualToString:self.remoteHostName] && dh.endpoint) {
+                                targetEp = dh.endpoint;
+                                self.lastEndpoint = targetEp;
+                                break;
+                            }
+                        }
+                    }
+                    if (targetEp != nil) {
+                        [self.network connectToEndpoint:targetEp pin:self.lastPin bitrateMbps:self.lastBitrateMbps fps:self.lastFps audioEnabled:self.lastAudioOn];
+                    } else {
+                        [self teardownSessionAndShowLauncherWithMessage:reason ?: @"连接已断开"];
+                    }
                 }
             });
             return;
@@ -283,6 +467,19 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
         [weakSelf.audioPlayer enqueueInt16StereoPCM:pcm];
     };
 
+    self.network.onAudioAAC = ^(NSData *aacFrame, uint16_t seq) {
+        [weakSelf.audioPlayer enqueueAACELDFrame:aacFrame sequence:seq];
+    };
+
+    self.network.onCursorShape = ^(uint32_t cid, uint16_t w, uint16_t h, uint16_t hx, uint16_t hy, BOOL vis, float sc, NSData *rgba) {
+        [weakSelf.videoView applyCursorId:cid width:w height:h hotX:hx hotY:hy visible:vis scale:sc rgbaData:rgba];
+    };
+
+    self.network.onDirtyTile = ^(uint16_t x, uint16_t y, uint16_t w, uint16_t h, BOOL isRef, NSData *bgra) {
+        (void)isRef;
+        [weakSelf.videoView applyDirtyTileBGRA:bgra x:x y:y width:w height:h];
+    };
+
     self.network.onClipboard = ^(uint8_t kind, NSData *content) {
         [weakSelf.clipboardSync applyRemoteKind:kind content:content];
     };
@@ -305,7 +502,6 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
             self.remoteScreenLocked = nowLocked;
             self.remoteSecureInput = nowSecure;
             if (nowLocked && !wasLocked) {
-                [self showHudTemporarily];
                 [self showToast:@"🔒 被控端已锁屏（macOS 安全输入下可能无法直接输入密码）" duration:5.0];
             } else if (!nowLocked && wasLocked) {
                 [self showToast:@"🔓 被控端已解锁，画面已恢复" duration:2.5];
@@ -339,6 +535,9 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
             [self showToast:(active ? @"快捷键穿透已开启（按 Ctrl+Option+Cmd+G 释放）" : @"快捷键穿透已关闭") duration:2.5];
         }
     };
+    self.grabber.onToggleHudHotkey = ^{
+        [weakSelf toggleHudBar];
+    };
 }
 
 #pragma mark - Launcher Window
@@ -360,7 +559,7 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
     title.frame = NSMakeRect(24, 430, 320, 26);
     [root addSubview:title];
 
-    NSTextField *sub = [NSTextField labelWithString:@"开源免费的 macOS 局域网原生远程桌面 · TLS 加密 · H.264 硬件解码 · 支持老 Intel Mac"];
+    NSTextField *sub = [NSTextField labelWithString:@"开源免费的 macOS 局域网原生远程桌面 · TLS 加密 · H.264/HEVC 硬解 · 兼容全系新老 Mac"];
     sub.font = [NSFont systemFontOfSize:11.5];
     sub.textColor = NSColor.secondaryLabelColor;
     sub.frame = NSMakeRect(24, 408, 452, 18);
@@ -428,9 +627,14 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
     qLbl.frame = NSMakeRect(24, 168, 70, 20);
     [root addSubview:qLbl];
 
+    BOOL hwH264 = VTIsHardwareDecodeSupported(kCMVideoCodecType_H264);
+    BOOL hasMetal = ([LDMetalRenderer preferredMetalDevice] != nil);
+    NSInteger defaultBitrateIdx = (hwH264 && hasMetal) ? 2 : 1;
+    NSInteger defaultFpsIdx = (hwH264 && hasMetal) ? 1 : 0;
+
     self.bitratePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(92, 164, 152, 26) pullsDown:NO];
     [self.bitratePopup addItemsWithTitles:@[@"10 Mbps（清凉省电）", @"15 Mbps（省流）", @"25 Mbps（流畅推荐）", @"35 Mbps（锐利）", @"50 Mbps（无损内网）"]];
-    NSInteger bIdx = [ud objectForKey:kPrefBitrateIdx] ? [ud integerForKey:kPrefBitrateIdx] : 2;
+    NSInteger bIdx = [ud objectForKey:kPrefBitrateIdx] ? [ud integerForKey:kPrefBitrateIdx] : defaultBitrateIdx;
     [self.bitratePopup selectItemAtIndex:MAX(0, MIN(4, bIdx))];
     [root addSubview:self.bitratePopup];
 
@@ -439,7 +643,7 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
                                                               target:nil
                                                               action:nil];
     self.fpsControl.frame = NSMakeRect(258, 164, 118, 26);
-    NSInteger fIdx = [ud objectForKey:kPrefFpsIdx] ? [ud integerForKey:kPrefFpsIdx] : 1;
+    NSInteger fIdx = [ud objectForKey:kPrefFpsIdx] ? [ud integerForKey:kPrefFpsIdx] : defaultFpsIdx;
     self.fpsControl.selectedSegment = (fIdx == 0) ? 0 : 1;
     [root addSubview:self.fpsControl];
 
@@ -511,12 +715,37 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
 }
 
 - (void)updateClientBackingResolution {
-    NSScreen *scr = self.launcherWindow.screen ?: NSScreen.mainScreen ?: NSScreen.screens.firstObject;
-    if (scr) {
-        CGFloat scale = MAX(1.0, scr.backingScaleFactor);
-        self.network.clientPixelWidth = (int)llround(scr.frame.size.width * scale);
-        self.network.clientPixelHeight = (int)llround(scr.frame.size.height * scale);
+    NSScreen *scr = (self.sessionWindow.isVisible ? self.sessionWindow.screen : nil)
+        ?: self.launcherWindow.screen
+        ?: NSScreen.mainScreen
+        ?: NSScreen.screens.firstObject;
+    if (!scr) return;
+    CGFloat backingScale = MAX(1.0, scr.backingScaleFactor);
+    self.network.clientScaleFactor = (double)backingScale;
+    self.network.clientPhysicalWidthMm = 0.0;
+    self.network.clientPhysicalHeightMm = 0.0;
+    NSNumber *screenNum = scr.deviceDescription[@"NSScreenNumber"];
+    if (screenNum) {
+        CGDirectDisplayID did = (CGDirectDisplayID)screenNum.unsignedIntValue;
+        CGSize physMm = CGDisplayScreenSize(did);
+        if (physMm.width >= 120.0 && physMm.height >= 80.0) {
+            self.network.clientPhysicalWidthMm = physMm.width;
+            self.network.clientPhysicalHeightMm = physMm.height;
+        }
+        CGDisplayModeRef curMode = CGDisplayCopyDisplayMode(did);
+        if (curMode) {
+            size_t pw = CGDisplayModeGetPixelWidth(curMode);
+            size_t ph = CGDisplayModeGetPixelHeight(curMode);
+            CGDisplayModeRelease(curMode);
+            if (pw >= 1024 && ph >= 600) {
+                self.network.clientPixelWidth = (int)pw;
+                self.network.clientPixelHeight = (int)ph;
+                return;
+            }
+        }
     }
+    self.network.clientPixelWidth = (int)llround(scr.frame.size.width * backingScale);
+    self.network.clientPixelHeight = (int)llround(scr.frame.size.height * backingScale);
 }
 
 - (void)onConnectClicked {
@@ -547,6 +776,7 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
     self.sessionWasEstablished = NO;
     self.reconnectAttempts = 0;
     self.autoCoolAppliedForSW = NO;
+    self.autoHevcFallbackSent = NO;
     self.remoteScreenLocked = NO;
     self.remoteSecureInput = NO;
     if (self.sessionCoolMode) {
@@ -588,9 +818,44 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
 
 #pragma mark - Session Window & HUD
 
+- (void)syncHudResPopupForWidth:(CGFloat)w {
+    if (self.sessionCoolMode) {
+        [self.hudResPopup selectItemAtIndex:1];
+        return;
+    }
+    if (self.network.requestedMaxCaptureWidth == 0) {
+        [self.hudResPopup selectItemAtIndex:0];
+        return;
+    }
+    if (w >= 3400) {
+        [self.hudResPopup selectItemAtIndex:4];
+    } else if (w >= 2700) {
+        [self.hudResPopup selectItemAtIndex:3];
+    } else if (w >= 2400) {
+        [self.hudResPopup selectItemAtIndex:2];
+    } else {
+        [self.hudResPopup selectItemAtIndex:1];
+    }
+}
+
 - (void)openSessionWindowWithResolution:(CGSize)remoteRes {
-    if (!self.sessionWindow) {
+    BOOL wasBuilt = (self.sessionWindow != nil);
+    if (!wasBuilt) {
         [self buildSessionWindow];
+    }
+    if (!wasBuilt && (self.sessionWindow.styleMask & NSWindowStyleMaskFullScreen) == 0 &&
+        remoteRes.width > 0 && remoteRes.height > 0) {
+        NSScreen *scr = self.launcherWindow.screen ?: NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+        NSRect sf = scr ? scr.visibleFrame : NSMakeRect(0, 0, 1280, 800);
+        CGFloat aspect = remoteRes.width / remoteRes.height;
+        CGFloat w = MIN(1240.0, sf.size.width * 0.88);
+        CGFloat h = w / aspect;
+        if (h > sf.size.height * 0.88) {
+            h = sf.size.height * 0.88;
+            w = h * aspect;
+        }
+        [self.sessionWindow setContentSize:NSMakeSize(floor(w), floor(h))];
+        [self.sessionWindow center];
     }
 
     NSData *queuedCfg = nil;
@@ -605,18 +870,11 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
 
     self.videoView.remoteResolution = remoteRes;
     self.videoView.fillScreen = self.sessionFillScreen;
-    self.videoView.hideLocalCursor = self.sessionRemoteCursor;
+    self.videoView.cursorPlaneActive = self.sessionCursorPlane;
+    self.videoView.hideLocalCursor = self.sessionCursorPlane ? NO : self.sessionRemoteCursor;
     self.sessionWindow.title = [NSString stringWithFormat:@"LanDesk · %@", self.remoteHostName];
     [self.hudBitratePopup selectItemAtIndex:self.bitratePopup.indexOfSelectedItem];
-    if (remoteRes.width >= 3400) {
-        [self.hudResPopup selectItemAtIndex:3];
-    } else if (remoteRes.width >= 2700) {
-        [self.hudResPopup selectItemAtIndex:2];
-    } else if (remoteRes.width >= 2400) {
-        [self.hudResPopup selectItemAtIndex:1];
-    } else {
-        [self.hudResPopup selectItemAtIndex:0];
-    }
+    [self syncHudResPopupForWidth:remoteRes.width];
 
     self.audioPlayer.muted = self.sessionAudioMuted;
     if (!self.sessionAudioMuted) {
@@ -626,17 +884,23 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
     [self.clipboardSync start];
     self.grabber.targetWindow = self.sessionWindow;
 
+    self.hudExpanded = NO;
+    self.hudBar.hidden = YES;
+    self.hudBar.alphaValue = 0.0;
+    [self.hudHideTimer invalidate];
+    self.hudHideTimer = nil;
+    [self updateHudBarAnchor];
+    [self.hudPill updateCompactFps:0 expanded:NO];
     [self refreshHudButtons];
-    [self updateTelemetryText];
 
     [self.launcherWindow orderOut:nil];
     [self.sessionWindow makeKeyAndOrderFront:nil];
     [self.sessionWindow makeFirstResponder:self.videoView];
+    [self layoutHudPill];
     if (self.autoFullCheck.state == NSControlStateValueOn &&
         (self.sessionWindow.styleMask & NSWindowStyleMaskFullScreen) == 0) {
         [self.sessionWindow toggleFullScreen:nil];
     }
-    [self showHudTemporarily];
 }
 
 - (void)buildSessionWindow {
@@ -681,31 +945,47 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
         if (!self) return;
         self.currentFps = fps;
         self.currentMbps = mbps;
+        [self.hudPill updateCompactFps:fps expanded:self.hudExpanded];
         [self updateTelemetryText];
         self.heartbeatTicks += 1;
         if (self.heartbeatTicks % 10 == 0) {
-            LDLogInfo(@"heartbeat fps=%d mbps=%.1f rtt=%.1fms hw=%d tx=%s fec=%llu drop=%llu locked=%d",
+            NSString *cName = self.videoView.activeCodecName.length > 0 ? self.videoView.activeCodecName : (self.sessionCodec ?: @"H264");
+            LDLogInfo(@"heartbeat fps=%d mbps=%.1f rtt=%.1fms hw=%d codec=%@ tx=%s fec=%llu drop=%llu tile=%llu locked=%d",
                       fps, mbps, self.currentRttMs, self.videoView.usingHardwareDecode,
+                      cName,
                       self.network.usingUDPTransport ? "udp" : "tcp",
                       self.network.udpFecRecovered, self.network.udpDroppedFrames,
+                      self.network.dirtyTilesReceived,
                       self.remoteScreenLocked);
         }
     };
-    self.videoView.onMouseNearTop = ^(BOOL nearTop) {
-        if (nearTop) {
-            [weakSelf showHudTemporarily];
+    self.videoView.onToggleHud = ^{
+        [weakSelf toggleHudBar];
+    };
+    self.videoView.onCanvasClicked = ^{
+        if (weakSelf.hudExpanded) {
+            [weakSelf hideHudBar];
         }
+    };
+    self.videoView.onMetalFallback = ^{
+        [weakSelf.network sendControlJSON:@{@"cmd": @"setMetalCapable", @"enabled": @NO}];
+        [weakSelf showToast:@"已自动切换兼容渲染模式 (CALayer)" duration:3.5];
     };
     self.videoView.onDecodeModeChanged = ^(BOOL usingHardware) {
         __strong typeof(weakSelf) self = weakSelf;
         if (!self) return;
         [self updateTelemetryText];
+        if (!usingHardware && [self.videoView.activeCodecName isEqualToString:@"HEVC"] && !self.autoHevcFallbackSent) {
+            self.autoHevcFallbackSent = YES;
+            [self.network sendControlJSON:@{@"cmd": @"setVideoCodec", @"codec": @"h264"}];
+            [self showToast:@"当前 Mac 不支持 HEVC 硬解，已自动切换至 H.264 硬件解码" duration:4.0];
+            return;
+        }
         if (!usingHardware && !self.autoCoolAppliedForSW) {
             self.autoCoolAppliedForSW = YES;
             if (!self.sessionCoolMode) {
                 [self applyCoolModeEnabled:YES persist:NO showDefaultToast:NO];
             }
-            [self showHudTemporarily];
             [self showToast:@"⚠️ 当前为 CPU 软解 (SW)，已自动开启清凉模式（1080p·30fps·10M）防发热" duration:5.0];
         }
     };
@@ -722,15 +1002,17 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
         }
     };
 
-    // Floating Translucent Top HUD
-    self.hudBar = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, h - 46, 760, 38)];
+    // Floating Translucent Expandable HUD (collapsed by default, never covers remote menu bar)
+    self.hudBar = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 14, 760, 36)];
     self.hudBar.material = NSVisualEffectMaterialHUDWindow;
     self.hudBar.blendingMode = NSVisualEffectBlendingModeWithinWindow;
-    self.hudBar.state = NSVisualEffectStateActive;
+    self.hudBar.state = NSVisualEffectStateInactive;
     self.hudBar.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     self.hudBar.wantsLayer = YES;
     self.hudBar.layer.cornerRadius = 12;
     self.hudBar.layer.masksToBounds = YES;
+    self.hudBar.hidden = YES;
+    self.hudBar.alphaValue = 0.0;
     self.hudBar.translatesAutoresizingMaskIntoConstraints = NO;
     [container addSubview:self.hudBar];
 
@@ -742,8 +1024,12 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
     hudStack.translatesAutoresizingMaskIntoConstraints = NO;
     [self.hudBar addSubview:hudStack];
 
+    self.hudBarTopConstraint = [self.hudBar.topAnchor constraintEqualToAnchor:container.topAnchor constant:40];
+    self.hudBarBottomConstraint = [self.hudBar.bottomAnchor constraintEqualToAnchor:container.bottomAnchor constant:-14];
+    self.hudBarTopConstraint.active = NO;
+    self.hudBarBottomConstraint.active = YES;
+
     [NSLayoutConstraint activateConstraints:@[
-        [self.hudBar.topAnchor constraintEqualToAnchor:container.topAnchor constant:10],
         [self.hudBar.centerXAnchor constraintEqualToAnchor:container.centerXAnchor],
         [self.hudBar.widthAnchor constraintLessThanOrEqualToAnchor:container.widthAnchor constant:-16],
         [self.hudBar.heightAnchor constraintEqualToConstant:36],
@@ -752,6 +1038,26 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
         [hudStack.topAnchor constraintEqualToAnchor:self.hudBar.topAnchor],
         [hudStack.bottomAnchor constraintEqualToAnchor:self.hudBar.bottomAnchor]
     ]];
+
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    self.hudPillNormX = [ud objectForKey:kPrefHudPillNormX] ? MIN(1.0, MAX(0.0, [ud doubleForKey:kPrefHudPillNormX])) : 0.99;
+    self.hudPillNormY = [ud objectForKey:kPrefHudPillNormY] ? MIN(1.0, MAX(0.0, [ud doubleForKey:kPrefHudPillNormY])) : 0.02;
+
+    self.hudPill = [[LDHudPillView alloc] initWithFrame:NSMakeRect(MAX(8, w - 104), 10, 92, 24)];
+    self.hudPill.toolTip = @"点击展开/收起工具栏（⌃⌥⌘H）· 支持拖动至屏幕任意角落";
+    self.hudPill.onClick = ^{
+        [weakSelf toggleHudBar];
+    };
+    self.hudPill.onMoved = ^(CGPoint normPos) {
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+        self.hudPillNormX = normPos.x;
+        self.hudPillNormY = normPos.y;
+        [NSUserDefaults.standardUserDefaults setDouble:normPos.x forKey:kPrefHudPillNormX];
+        [NSUserDefaults.standardUserDefaults setDouble:normPos.y forKey:kPrefHudPillNormY];
+        [self updateHudBarAnchor];
+    };
+    [container addSubview:self.hudPill];
 
     self.hudTelemetry = [NSTextField labelWithString:@"● 连接中..."];
     self.hudTelemetry.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
@@ -791,7 +1097,7 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
     [hudStack addArrangedSubview:self.hudCoolBtn];
 
     self.hudResPopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    [self.hudResPopup addItemsWithTitles:@[@"1080p", @"2560p", @"2880p", @"4K"]];
+    [self.hudResPopup addItemsWithTitles:@[@"原生", @"1080p", @"2560p", @"2880p", @"4K"]];
     self.hudResPopup.controlSize = NSControlSizeSmall;
     self.hudResPopup.target = self;
     self.hudResPopup.action = @selector(changeHudResolution);
@@ -843,7 +1149,13 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
     discBtn.controlSize = NSControlSizeSmall;
     [hudStack addArrangedSubview:discBtn];
 
-    // Toast overlay bottom-right
+    NSButton *closeHudBtn = [NSButton buttonWithTitle:@"✕" target:self action:@selector(hideHudBar)];
+    closeHudBtn.bezelStyle = NSBezelStyleRounded;
+    closeHudBtn.controlSize = NSControlSizeSmall;
+    closeHudBtn.toolTip = @"收起工具栏 (⌃⌥⌘H)";
+    [hudStack addArrangedSubview:closeHudBtn];
+
+    // Toast overlay bottom-right (above pill / bottom bar)
     self.toastLabel = [NSTextField labelWithString:@""];
     self.toastLabel.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
     self.toastLabel.textColor = NSColor.whiteColor;
@@ -854,9 +1166,10 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
     self.toastLabel.hidden = YES;
     self.toastLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [container addSubview:self.toastLabel];
+    self.toastBottomConstraint = [self.toastLabel.bottomAnchor constraintEqualToAnchor:container.bottomAnchor constant:-46];
     [NSLayoutConstraint activateConstraints:@[
         [self.toastLabel.trailingAnchor constraintEqualToAnchor:container.trailingAnchor constant:-16],
-        [self.toastLabel.bottomAnchor constraintEqualToAnchor:container.bottomAnchor constant:-16],
+        self.toastBottomConstraint,
         [self.toastLabel.heightAnchor constraintEqualToConstant:30],
         [self.toastLabel.widthAnchor constraintGreaterThanOrEqualToConstant:200]
     ]];
@@ -871,7 +1184,7 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
 - (void)windowDidBecomeKey:(NSNotification *)notification {
     if (notification.object == self.sessionWindow && self.videoView) {
         [self.sessionWindow makeFirstResponder:self.videoView];
-        self.videoView.hideLocalCursor = self.sessionRemoteCursor;
+        self.videoView.hideLocalCursor = self.sessionCursorPlane ? NO : self.sessionRemoteCursor;
     }
 }
 
@@ -894,6 +1207,7 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
 - (void)windowDidEnterFullScreen:(NSNotification *)notification {
     if (notification.object == self.sessionWindow) {
         [self refreshHudButtons];
+        [self layoutHudPill];
         [self restoreVideoFocus];
     }
 }
@@ -901,12 +1215,21 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
 - (void)windowDidExitFullScreen:(NSNotification *)notification {
     if (notification.object == self.sessionWindow) {
         [self refreshHudButtons];
+        [self layoutHudPill];
         [self restoreVideoFocus];
+    }
+}
+
+- (void)windowDidResize:(NSNotification *)notification {
+    if (notification.object == self.sessionWindow) {
+        [self layoutHudPill];
     }
 }
 
 - (void)teardownSessionAndShowLauncherWithMessage:(NSString *)msg {
     self.videoView.hideLocalCursor = NO;
+    self.hudExpanded = NO;
+    self.hudBar.hidden = YES;
     [self.grabber stop];
     [self.clipboardSync stop];
     [self.audioPlayer stop];
@@ -922,31 +1245,83 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
 
 #pragma mark - HUD Actions & Feedback
 
-- (void)showHudTemporarily {
+- (void)layoutHudPill {
+    if (!self.sessionWindow.contentView || !self.hudPill) return;
+    NSRect sb = self.sessionWindow.contentView.bounds;
+    NSSize sz = self.hudPill.frame.size;
+    CGFloat margin = 8.0;
+    CGFloat spanX = MAX(0.0, sb.size.width - sz.width - margin * 2.0);
+    CGFloat spanY = MAX(0.0, sb.size.height - sz.height - margin * 2.0);
+    CGFloat x = margin + spanX * MIN(1.0, MAX(0.0, self.hudPillNormX));
+    CGFloat y = margin + spanY * MIN(1.0, MAX(0.0, self.hudPillNormY));
+    [self.hudPill setFrameOrigin:NSMakePoint(x, y)];
+    [self updateHudBarAnchor];
+}
+
+- (void)updateHudBarAnchor {
+    BOOL pillInTopHalf = (self.hudPillNormY > 0.55);
+    self.hudBarTopConstraint.active = pillInTopHalf;
+    self.hudBarBottomConstraint.active = !pillInTopHalf;
+    if (self.toastBottomConstraint) {
+        self.toastBottomConstraint.constant = (self.hudExpanded && !pillInTopHalf) ? -58.0 : -46.0;
+    }
+}
+
+- (void)toggleHudBar {
+    if (self.hudExpanded) {
+        [self hideHudBar];
+    } else {
+        [self showHudBar];
+    }
+}
+
+- (void)showHudBar {
+    self.hudExpanded = YES;
+    [self updateHudBarAnchor];
     self.hudBar.state = NSVisualEffectStateActive;
     self.hudBar.alphaValue = 1.0;
     self.hudBar.hidden = NO;
     [self updateTelemetryText];
+    [self.hudPill updateCompactFps:self.currentFps expanded:YES];
+    [self scheduleHudAutoHide];
+}
+
+- (void)hideHudBar {
+    [self.hudHideTimer invalidate];
+    self.hudHideTimer = nil;
+    self.hudExpanded = NO;
+    [self updateHudBarAnchor];
+    [self.hudPill updateCompactFps:self.currentFps expanded:NO];
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
+        context.duration = 0.2;
+        self.hudBar.animator.alphaValue = 0.0;
+    } completionHandler:^{
+        if (!self.hudExpanded) {
+            self.hudBar.state = NSVisualEffectStateInactive;
+            self.hudBar.hidden = YES;
+        }
+    }];
+}
+
+- (void)scheduleHudAutoHide {
     [self.hudHideTimer invalidate];
     __weak typeof(self) weakSelf = self;
-    self.hudHideTimer = [NSTimer scheduledTimerWithTimeInterval:3.2 repeats:NO block:^(NSTimer *timer) {
+    self.hudHideTimer = [NSTimer scheduledTimerWithTimeInterval:6.0 repeats:NO block:^(NSTimer *timer) {
         __strong typeof(weakSelf) self = weakSelf;
-        if (!self) return;
+        if (!self || !self.hudExpanded) return;
         NSPoint loc = [self.sessionWindow mouseLocationOutsideOfEventStream];
-        if (self.sessionWindow.contentView && (self.sessionWindow.contentView.bounds.size.height - loc.y) <= 72.0) {
-            [self showHudTemporarily];
+        if (NSPointInRect(loc, NSInsetRect(self.hudBar.frame, -14.0, -14.0))) {
+            [self scheduleHudAutoHide];
             return;
         }
-        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
-            context.duration = 0.25;
-            self.hudBar.animator.alphaValue = 0.0;
-        } completionHandler:^{
-            if (self.hudBar.alphaValue < 0.05) {
-                self.hudBar.state = NSVisualEffectStateInactive;
-                self.hudBar.hidden = YES;
-            }
-        }];
+        [self hideHudBar];
     }];
+}
+
+- (void)showHudTemporarily {
+    if (self.hudExpanded) {
+        [self scheduleHudAutoHide];
+    }
 }
 
 - (void)showToast:(NSString *)msg duration:(NSTimeInterval)sec {
@@ -962,18 +1337,20 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
 - (void)updateTelemetryText {
     if (self.hudBar.hidden) return;
     NSString *decTag = self.videoView.usingHardwareDecode ? @"HW" : @"SW";
+    NSString *codecTag = self.videoView.activeCodecName.length > 0 ? self.videoView.activeCodecName : (self.sessionCodec ?: @"H264");
     NSString *txTag = self.network.usingUDPTransport ? @"UDP" : @"TCP";
     NSString *host = self.remoteHostName ?: @"远程 Mac";
     if ([host hasSuffix:@".local"] && host.length > 6) {
         host = [host substringToIndex:(host.length - 6)];
     }
     NSString *lockSuffix = self.remoteScreenLocked ? @" | 🔒已锁屏" : (self.remoteSecureInput ? @" | 🔐安全输入" : @"");
-    self.hudTelemetry.stringValue = [NSString stringWithFormat:@"🔒 %@ | %.0f ms | %d fps | %.1f Mbps | %@ · %@%@",
+    self.hudTelemetry.stringValue = [NSString stringWithFormat:@"🔒 %@ | %.0f ms | %d fps | %.1f Mbps | %@ · %@ · %@%@",
                                      host,
                                      self.currentRttMs,
                                      self.currentFps,
                                      self.currentMbps,
                                      decTag,
+                                     codecTag,
                                      txTag,
                                      lockSuffix];
 }
@@ -1063,8 +1440,9 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
     }
     if (enabled) {
         self.sessionFps = 30;
-        [self.hudResPopup selectItemAtIndex:0];
+        [self.hudResPopup selectItemAtIndex:1];
         [self.hudBitratePopup selectItemAtIndex:0];
+        self.network.requestedMaxCaptureWidth = 1920;
         [self.network sendControlJSON:@{@"cmd": @"setResolution", @"maxWidth": @1920}];
         [self.network sendControlJSON:@{@"cmd": @"setQuality", @"bitrateMbps": @10, @"fps": @30}];
         if (showToast) {
@@ -1072,12 +1450,13 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
         }
     } else {
         self.sessionFps = 60;
-        [self.hudResPopup selectItemAtIndex:1];
+        [self.hudResPopup selectItemAtIndex:0];
         [self.hudBitratePopup selectItemAtIndex:2];
-        [self.network sendControlJSON:@{@"cmd": @"setResolution", @"maxWidth": @2560}];
+        self.network.requestedMaxCaptureWidth = 0;
+        [self.network sendControlJSON:@{@"cmd": @"setResolution", @"maxWidth": @0}];
         [self.network sendControlJSON:@{@"cmd": @"setQuality", @"bitrateMbps": @25, @"fps": @60}];
         if (showToast) {
-            [self showToast:@"已切回高清流畅模式（2560p · 60fps · 25M）" duration:2.5];
+            [self showToast:@"已切回原生高清流畅模式（原生分辨率 · 60fps · 25M）" duration:2.5];
         }
     }
     [self refreshHudButtons];
@@ -1122,13 +1501,18 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
 }
 
 - (void)changeHudResolution {
-    const int widths[4] = {1920, 2560, 2880, 3840};
-    NSInteger idx = MAX(0, MIN(3, self.hudResPopup.indexOfSelectedItem));
+    const int widths[5] = {0, 1920, 2560, 2880, 3840};
+    NSInteger idx = MAX(0, MIN(4, self.hudResPopup.indexOfSelectedItem));
     self.sessionCoolMode = NO;
     [NSUserDefaults.standardUserDefaults setBool:NO forKey:kPrefCoolMode];
+    self.network.requestedMaxCaptureWidth = widths[idx];
     [self.network sendControlJSON:@{@"cmd": @"setResolution", @"maxWidth": @(widths[idx])}];
     [self refreshHudButtons];
-    [self showToast:[NSString stringWithFormat:@"正在切换分辨率宽度至 %dpx...", widths[idx]] duration:2.0];
+    if (widths[idx] == 0) {
+        [self showToast:@"正在恢复主控端原生自适应分辨率..." duration:2.0];
+    } else {
+        [self showToast:[NSString stringWithFormat:@"正在切换分辨率宽度至 %dpx...", widths[idx]] duration:2.0];
+    }
     [self restoreVideoFocus];
     [self showHudTemporarily];
 }
@@ -1153,7 +1537,7 @@ static NSString *const kPrefCoolMode    = @"ld.client.coolMode";
 
 - (void)toggleRemoteCursor {
     self.sessionRemoteCursor = !self.sessionRemoteCursor;
-    self.videoView.hideLocalCursor = self.sessionRemoteCursor;
+    self.videoView.hideLocalCursor = self.sessionCursorPlane ? NO : self.sessionRemoteCursor;
     [self.network sendControlJSON:@{@"cmd": @"setRemoteCursor", @"enabled": @(self.sessionRemoteCursor)}];
     [self refreshHudButtons];
     [self showToast:(self.sessionRemoteCursor ? @"已切换为远端系统光标（本地隐藏防重影）" : @"已切换为 0 延迟本地光标") duration:2.2];

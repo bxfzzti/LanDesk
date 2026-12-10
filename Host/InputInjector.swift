@@ -2,12 +2,54 @@ import Foundation
 import CoreGraphics
 
 final class InputInjector {
-    var activeDisplayID: CGDirectDisplayID = CGMainDisplayID()
+    var activeDisplayID: CGDirectDisplayID = CGMainDisplayID() {
+        didSet {
+            if oldValue != activeDisplayID {
+                refreshDisplayBounds()
+            }
+        }
+    }
     var dryRun: Bool = false
     private(set) var currentModifiers: CGEventFlags = []
     private var lastCursorPoint: CGPoint?
     private let eventSource = CGEventSource(stateID: .privateState)
     private var pressedModifierKeyCodes: Set<CGKeyCode> = []
+    private var cachedDisplayBounds: CGRect = .zero
+    private let boundsLock = NSLock()
+    private var lastStickyCheckAtNs: UInt64 = 0
+    private var reconfigRegistered = false
+
+    init() {
+        refreshDisplayBounds()
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        if CGDisplayRegisterReconfigurationCallback(Self.displayReconfigCallback, refcon) == .success {
+            reconfigRegistered = true
+        }
+    }
+
+    deinit {
+        if reconfigRegistered {
+            let refcon = Unmanaged.passUnretained(self).toOpaque()
+            CGDisplayRemoveReconfigurationCallback(Self.displayReconfigCallback, refcon)
+        }
+    }
+
+    private static let displayReconfigCallback: CGDisplayReconfigurationCallBack = { _, flags, userInfo in
+        guard let userInfo = userInfo else { return }
+        if flags.contains(.beginConfigurationFlag) { return }
+        let injector = Unmanaged<InputInjector>.fromOpaque(userInfo).takeUnretainedValue()
+        injector.refreshDisplayBounds()
+    }
+
+    func refreshDisplayBounds() {
+        var bounds = CGDisplayBounds(activeDisplayID)
+        if bounds.size.width < 100 || bounds.size.height < 100 {
+            bounds = CGDisplayBounds(CGMainDisplayID())
+        }
+        boundsLock.lock()
+        cachedDisplayBounds = bounds
+        boundsLock.unlock()
+    }
 
     func resetState() {
         releaseAllModifiers()
@@ -85,9 +127,14 @@ final class InputInjector {
     private func mapPoint(normX: Float, normY: Float) -> CGPoint {
         let clampedX = CGFloat(max(0.0, min(1.0, normX)))
         let clampedY = CGFloat(max(0.0, min(1.0, normY)))
-        var bounds = CGDisplayBounds(activeDisplayID)
+        boundsLock.lock()
+        var bounds = cachedDisplayBounds
+        boundsLock.unlock()
         if bounds.size.width < 100 || bounds.size.height < 100 {
-            bounds = CGDisplayBounds(CGMainDisplayID())
+            refreshDisplayBounds()
+            boundsLock.lock()
+            bounds = cachedDisplayBounds
+            boundsLock.unlock()
         }
         let x = bounds.origin.x + clampedX * max(1.0, bounds.size.width - 1.0)
         let y = bounds.origin.y + clampedY * max(1.0, bounds.size.height - 1.0)
@@ -119,10 +166,14 @@ final class InputInjector {
         case LDMouseScroll:
             syncCursorIfNeeded(pt)
             if currentModifiers.isEmpty {
-                let sysFlags = CGEventSource.flagsState(.combinedSessionState)
-                let stickyMask: CGEventFlags = [.maskCommand, .maskShift, .maskAlternate, .maskControl]
-                if !sysFlags.intersection(stickyMask).isEmpty {
-                    clearStuckSystemModifiers(sysFlags)
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                if nowNs >= lastStickyCheckAtNs && (nowNs - lastStickyCheckAtNs) >= 200_000_000 {
+                    lastStickyCheckAtNs = nowNs
+                    let sysFlags = CGEventSource.flagsState(.combinedSessionState)
+                    let stickyMask: CGEventFlags = [.maskCommand, .maskShift, .maskAlternate, .maskControl]
+                    if !sysFlags.intersection(stickyMask).isEmpty {
+                        clearStuckSystemModifiers(sysFlags)
+                    }
                 }
             }
             let isPrecise = ((payload.scrollFlags >> 16) & 0x1) != 0

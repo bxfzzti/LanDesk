@@ -16,13 +16,14 @@ done
 rm -rf "$BUILD_DIR" "$DIST_DIR"
 mkdir -p "$BUILD_DIR" "$DIST_DIR"
 
-SIGN_ID="-"
+HOST_SIGN_ID="-"
 if [ "$RELEASE_MODE" -eq 0 ] && security find-identity -p codesigning 2>/dev/null | grep -q '"LanDesk Local Dev"'; then
-  SIGN_ID="LanDesk Local Dev"
-  echo "Using local code-signing identity: $SIGN_ID"
+  HOST_SIGN_ID="LanDesk Local Dev"
+  echo "Using local code-signing identity for Host: $HOST_SIGN_ID (Client uses ad-hoc -)"
 else
   echo "Using ad-hoc signing (-)"
 fi
+CLIENT_SIGN_ID="-"
 
 echo "=== 1. Generating .icns icons ==="
 swift "$ROOT_DIR/scripts/gen-icons.swift" "$BUILD_DIR/icons"
@@ -32,6 +33,7 @@ CLIENT_SRCS=(
   "$ROOT_DIR/Client/LDLogger.m"
   "$ROOT_DIR/Client/LDUDPAssembler.m"
   "$ROOT_DIR/Client/LDNetworkClient.m"
+  "$ROOT_DIR/Client/LDMetalRenderer.m"
   "$ROOT_DIR/Client/LDVideoView.m"
   "$ROOT_DIR/Client/LDAudioPlayer.m"
   "$ROOT_DIR/Client/LDShortcutGrabber.m"
@@ -44,13 +46,16 @@ CLIENT_FRAMEWORKS=(
   -framework Network
   -framework Security
   -framework AVFoundation
+  -framework AudioToolbox
   -framework VideoToolbox
   -framework CoreMedia
   -framework CoreVideo
   -framework IOSurface
   -framework CoreGraphics
   -framework QuartzCore
+  -framework Metal
   -framework ApplicationServices
+  -lcompression
 )
 
 for ARCH in x86_64 arm64; do
@@ -106,7 +111,7 @@ cat > "$CLIENT_APP/Contents/Info.plist" << 'PLIST'
 </plist>
 PLIST
 
-codesign --force --deep --sign "$SIGN_ID" "$CLIENT_APP"
+codesign --force --deep --sign "$CLIENT_SIGN_ID" "$CLIENT_APP"
 
 CLIENT_ZIP="$DIST_DIR/LanDeskClient-macOS11+-Universal.zip"
 (cd "$DIST_DIR" && ditto -c -k --sequesterRsrc --keepParent "LanDeskClient.app" "LanDeskClient-macOS11+-Universal.zip")
@@ -116,6 +121,10 @@ HOST_SWIFT_SRCS=(
   "$ROOT_DIR/Host/HostLogger.swift"
   "$ROOT_DIR/Host/HostConfig.swift"
   "$ROOT_DIR/Host/VideoEncoder.swift"
+  "$ROOT_DIR/Host/AudioEncoder.swift"
+  "$ROOT_DIR/Host/CursorTracker.swift"
+  "$ROOT_DIR/Host/DirtyTileEncoder.swift"
+  "$ROOT_DIR/Host/HostUDPSocket.swift"
   "$ROOT_DIR/Host/ScreenCaptureManager.swift"
   "$ROOT_DIR/Host/InputInjector.swift"
   "$ROOT_DIR/Host/ClipboardManager.swift"
@@ -134,6 +143,7 @@ for ARCH in x86_64 arm64; do
 
   swiftc -O -sdk "$SDK" -target "${ARCH}-apple-macosx14.0" -swift-version 5 \
     -import-objc-header "$ROOT_DIR/Host/Host-Bridging-Header.h" \
+    -lcompression \
     "$BUILD_DIR/VirtualDisplayBridge_$ARCH.o" \
     "${HOST_SWIFT_SRCS[@]}" \
     -o "$BUILD_DIR/LanDeskHost_$ARCH"
@@ -189,7 +199,7 @@ cat > "$HOST_APP/Contents/Info.plist" << 'PLIST'
 </plist>
 PLIST
 
-codesign --force --deep --sign "$SIGN_ID" "$HOST_APP"
+codesign --force --deep --sign "$HOST_SIGN_ID" "$HOST_APP"
 (cd "$DIST_DIR" && ditto -c -k --sequesterRsrc --keepParent "LanDeskHost.app" "LanDeskHost-macOS14+-Universal.zip")
 
 echo "=== 4. Packaging Gatekeeper-friendly .dmg ==="
