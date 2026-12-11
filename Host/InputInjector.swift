@@ -190,9 +190,10 @@ final class InputInjector {
             // Never inject zero-delta phase-only packets or synthetic gesture phases without HID gesture IDs;
             // CoreGraphics CGEvent(scrollWheelEvent2Source:units:.pixel) handles smooth scrolling cleanly.
             guard dy != 0 || dx != 0 else { break }
+            _ = isPrecise
             if let ev = CGEvent(
                 scrollWheelEvent2Source: eventSource,
-                units: isPrecise ? .pixel : .line,
+                units: .pixel,
                 wheelCount: 2,
                 wheel1: dy,
                 wheel2: dx,

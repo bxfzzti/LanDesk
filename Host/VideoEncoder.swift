@@ -25,6 +25,7 @@ final class VideoEncoder {
     private var lastSubmittedPts: CMTime = .invalid
     private var lastTimestampMs: UInt32 = 0
     private var lastForcedIdrAtNs: UInt64 = 0
+    private var consecutiveEncodeErrors = 0
 
     var onConfig: ((Data) -> Void)?
     var onFrame: ((Data, Bool, UInt32) -> Void)?
@@ -64,28 +65,36 @@ final class VideoEncoder {
 
     func forceKeyframe(reencodeLastFrame: Bool = true) {
         queue.async {
+            if reencodeLastFrame, self.session != nil, let pb = self.lastPixelBuffer {
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                let elapsed = nowNs >= self.lastForcedIdrAtNs ? (nowNs - self.lastForcedIdrAtNs) : 150_000_000
+                guard elapsed >= 150_000_000 else {
+                    return
+                }
+                self.lastForcedIdrAtNs = nowNs
+                self.configLock.lock()
+                self.lastConfigData = nil
+                self.configLock.unlock()
+                let basePts = self.lastSubmittedPts.isValid
+                    ? self.lastSubmittedPts
+                    : (self.lastPts.isValid ? self.lastPts : .zero)
+                let nextPts = CMTimeAdd(basePts, CMTime(value: 1, timescale: 1000))
+                self.lastPts = nextPts
+                self.lastTimestampMs = self.lastTimestampMs &+ 1
+                self.forceNextKeyframe = false
+                self.encodeLocked(pixelBuffer: pb, pts: nextPts, timestampMs: self.lastTimestampMs, forceKey: true)
+                return
+            }
             self.forceNextKeyframe = true
             self.configLock.lock()
             self.lastConfigData = nil
             self.configLock.unlock()
+        }
+    }
 
-            guard reencodeLastFrame, self.session != nil, let pb = self.lastPixelBuffer else {
-                return
-            }
-            let nowNs = DispatchTime.now().uptimeNanoseconds
-            let elapsed = nowNs >= self.lastForcedIdrAtNs ? (nowNs - self.lastForcedIdrAtNs) : 150_000_000
-            guard elapsed >= 150_000_000 else {
-                return
-            }
-            self.lastForcedIdrAtNs = nowNs
-            let basePts = self.lastSubmittedPts.isValid
-                ? self.lastSubmittedPts
-                : (self.lastPts.isValid ? self.lastPts : .zero)
-            let nextPts = CMTimeAdd(basePts, CMTime(value: 1, timescale: 1000))
-            self.lastPts = nextPts
-            self.lastTimestampMs = self.lastTimestampMs &+ 1
-            self.forceNextKeyframe = false
-            self.encodeLocked(pixelBuffer: pb, pts: nextPts, timestampMs: self.lastTimestampMs, forceKey: true)
+    private func noteAsyncEncodeError() {
+        queue.async { [weak self] in
+            self?.forceNextKeyframe = true
         }
     }
 
@@ -144,8 +153,14 @@ final class VideoEncoder {
         )
         if status != noErr {
             Unmanaged<FrameContext>.fromOpaque(ctx).release()
-            HostLog.error("VideoEncoder encode failed: \(status)")
+            consecutiveEncodeErrors += 1
+            HostLog.error("VideoEncoder encode failed: \(status) (streak=\(consecutiveEncodeErrors)); recreating session")
+            invalidateLocked()
+            forceNextKeyframe = true
+            createSessionLocked()
+            return
         }
+        consecutiveEncodeErrors = 0
     }
 
     func invalidate() {
@@ -161,6 +176,7 @@ final class VideoEncoder {
         }
         lastPixelBuffer = nil
         lastSubmittedPts = .invalid
+        consecutiveEncodeErrors = 0
         configLock.lock()
         lastConfigData = nil
         configLock.unlock()
@@ -176,7 +192,12 @@ final class VideoEncoder {
         let callback: VTCompressionOutputCallback = { _, sourceFrameRefcon, status, _, sampleBuffer in
             guard let refcon = sourceFrameRefcon else { return }
             let frameCtx = Unmanaged<FrameContext>.fromOpaque(refcon).takeRetainedValue()
-            guard status == noErr, let sbuf = sampleBuffer, let enc = frameCtx.encoder else { return }
+            guard let enc = frameCtx.encoder else { return }
+            guard status == noErr, let sbuf = sampleBuffer else {
+                HostLog.error("VideoEncoder output error status=\(status) ts=\(frameCtx.tsMs)")
+                enc.noteAsyncEncodeError()
+                return
+            }
             enc.handleEncodedSample(sbuf, tsMs: frameCtx.tsMs)
         }
 
@@ -254,9 +275,20 @@ final class VideoEncoder {
         var totalLen: Int = 0
         var ptr: UnsafeMutablePointer<Int8>?
         let status = CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &ptr)
-        guard status == kCMBlockBufferNoErr, let rawPtr = ptr, totalLen > 0 else { return }
-
-        let data = Data(bytes: rawPtr, count: totalLen)
+        let data: Data
+        if status == kCMBlockBufferNoErr, let rawPtr = ptr, totalLen > 0, CMBlockBufferIsRangeContiguous(block, atOffset: 0, length: totalLen) {
+            data = Data(bytes: rawPtr, count: totalLen)
+        } else {
+            let blockLen = CMBlockBufferGetDataLength(block)
+            guard blockLen > 0 else { return }
+            var copied = Data(count: blockLen)
+            let copyStatus = copied.withUnsafeMutableBytes { raw -> OSStatus in
+                guard let dst = raw.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
+                return CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: blockLen, destination: dst)
+            }
+            guard copyStatus == kCMBlockBufferNoErr else { return }
+            data = copied
+        }
         onFrame?(data, isKeyframe, tsMs)
     }
 

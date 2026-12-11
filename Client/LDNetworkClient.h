@@ -61,6 +61,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)sendKey:(const LDKeyPayload *)key;
 - (void)sendClipboardKind:(uint8_t)kind content:(NSData *)content;
 - (void)sendControlJSON:(NSDictionary *)obj;
+- (void)requestKeyframeThrottled;
+- (void)dispatchOnVideoQueue:(dispatch_block_t)block;
 
 - (void)sendFileAtURL:(NSURL *)url
              progress:(nullable void (^)(NSString *fileName, double fraction))progressBlock

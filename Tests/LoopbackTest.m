@@ -14,6 +14,7 @@
 
 @interface LDVideoView (TestInspection)
 @property (nonatomic, strong, readonly) CALayer *videoLayer;
+- (void)triggerMetalFallback;
 @end
 
 @interface LDNetworkClient (TestInspection)
@@ -375,6 +376,29 @@ static void testVideoViewInputAndDecode(NSString * _Nullable h264BlobPath) {
             [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
         }
         assertTrue(view.hasRenderedFrame, "Decoder must recover and render IDR after invalidateDecoderForRecovery");
+
+        // Verify triggerMetalFallback while decoding completes promptly without AB-BA deadlock
+        if (view.metalRenderer.isAvailable) {
+            dispatch_semaphore_t fbDone = dispatch_semaphore_create(0);
+            dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+            dispatch_async(q, ^{
+                for (int i = 0; i < 4; i++) {
+                    [view enqueueVideoFrame:idrData isKeyframe:YES tsMs:(uint32_t)(40 + i * 16)];
+                }
+            });
+            dispatch_async(q, ^{
+                [view triggerMetalFallback];
+                dispatch_semaphore_signal(fbDone);
+            });
+            NSDate *fbDeadline = [NSDate dateWithTimeIntervalSinceNow:2.0];
+            while (dispatch_semaphore_wait(fbDone, DISPATCH_TIME_NOW) != 0) {
+                assertTrue([NSDate date].timeIntervalSince1970 < fbDeadline.timeIntervalSince1970,
+                           "triggerMetalFallback must not AB-BA deadlock");
+                [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+            }
+            [view enqueueVideoFrame:idrData isKeyframe:YES tsMs:120];
+        }
+
         printf("PASS: End-to-End Host VideoEncoder -> Client VTDecompressionSession -> %s + dirty tile + recovery verified (decode=%s)\n",
                view.metalRenderer.isAvailable ? "NV12 Metal" : "BGRA CALayer",
                view.usingHardwareDecode ? "HW" : "SW");
@@ -678,7 +702,7 @@ static void testUDPCryptoAndFECRecovery(void) {
     pHdr.timestampMs = 1316;
     NSData *earlyP = [asmblr ingestHeader:&pHdr payload:dummyP outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey];
     assertTrue(earlyP == nil && !needKey && !asmblr.waitingForKeyframe,
-               "out-of-order P-frame while earlier IDR is in flight must drop quietly without keyframe request");
+               "out-of-order P-frame while earlier IDR is in flight must hold cleanly without keyframe request");
 
     LDUdpHeader khLast;
     memset(&khLast, 0, sizeof(khLast));
@@ -695,6 +719,29 @@ static void testUDPCryptoAndFECRecovery(void) {
     assertTrue(completedKey != nil && completedKey.length == sizeof(keyBuf) && outKey == YES && !needKey && !asmblr.waitingForKeyframe,
                "in-flight IDR must still complete cleanly after out-of-order P-frame");
     assertTrue(memcmp(completedKey.bytes, keyBuf, sizeof(keyBuf)) == 0, "completed IDR payload must match byte-for-byte");
+
+    BOOL popKey = YES;
+    uint32_t popTs = 0;
+    NSData *poppedP = [asmblr popNextReadyFrameOutIsKeyframe:&popKey outTimestampMs:&popTs];
+    assertTrue(poppedP != nil && poppedP.length == 32 && popKey == NO && popTs == 1316,
+               "held P-frame 6 must drain immediately after IDR frame 5 completes");
+
+    // 5. Waiting-for-keyframe retry + TCP external IDR resync must never freeze at 0 FPS
+    pHdr.flags = 0;
+    pHdr.frameId = 8; // skip 7 -> triggers waitingForKeyframe
+    pHdr.timestampMs = 1348;
+    NSData *gapDrop = [asmblr ingestHeader:&pHdr payload:dummyP outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey];
+    assertTrue(gapDrop == nil && needKey == YES && asmblr.waitingForKeyframe == YES, "missing frame triggers keyframe wait");
+    usleep(460000);
+    pHdr.frameId = 9;
+    NSData *retryDrop = [asmblr ingestHeader:&pHdr payload:dummyP outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey];
+    assertTrue(retryDrop == nil && needKey == YES, "waitingForKeyframe must retry keyframe request if recovery IDR was lost");
+    [asmblr noteExternalKeyframeDelivered];
+    assertTrue(asmblr.waitingForKeyframe == NO, "TCP external IDR notification must clear UDP waitingForKeyframe");
+    pHdr.frameId = 10;
+    NSData *resumedP = [asmblr ingestHeader:&pHdr payload:dummyP outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey];
+    assertTrue(resumedP != nil && resumedP.length == 32 && outKey == NO && !needKey,
+               "UDP P-frame must resume cleanly after external TCP IDR");
 
     printf("PASS: UDP AES-128-CTR + HMAC-SHA256 + XOR-FEC recovery & gap resync verified\n");
 }
@@ -1029,16 +1076,35 @@ int main(int argc, const char * argv[]) {
         printf("PASS: Live E2E BSD UDP input (%d events), AAC-ELD audio (%luB->512f), cursor shape & dirty tile verified\n",
                hostRecvInputs, (unsigned long)gotAacData.length);
 
-        [client disconnect];
-
-        // 3. Reconnect with EMPTY PIN using saved trustToken
+        // 3. Fast reconnect (replacing active session before disconnect) with EMPTY PIN -> input must stay alive
         {
             LDNetworkClient *trustedClient = [[LDNetworkClient alloc] init];
             dispatch_semaphore_t tSem = dispatch_semaphore_create(0);
+            dispatch_semaphore_t tUdpSem = dispatch_semaphore_create(0);
+            dispatch_semaphore_t tStatsSem = dispatch_semaphore_create(0);
             __block BOOL tOK = NO;
+            __block int tStatsBefore = 0;
+            __block int tStatsAfter = 0;
+            __block int tStatsStage = 0;
             trustedClient.onWelcome = ^(NSDictionary *info) {
                 tOK = [info[@"ok"] boolValue];
                 dispatch_semaphore_signal(tSem);
+            };
+            trustedClient.onTransportModeChanged = ^(BOOL usingUDP) {
+                if (usingUDP) {
+                    dispatch_semaphore_signal(tUdpSem);
+                }
+            };
+            trustedClient.onControlJSON = ^(NSDictionary *obj) {
+                if ([obj[@"event"] isEqualToString:@"selftestStats"]) {
+                    int val = [obj[@"recvInputEvents"] intValue];
+                    if (tStatsStage == 0) {
+                        tStatsBefore = val;
+                    } else {
+                        tStatsAfter = val;
+                    }
+                    dispatch_semaphore_signal(tStatsSem);
+                }
             };
             [trustedClient connectToHost:@"127.0.0.1" port:port pin:@"" bitrateMbps:25 fps:60 audioEnabled:NO];
             NSDate *tDeadline = [NSDate dateWithTimeIntervalSinceNow:5.0];
@@ -1047,8 +1113,32 @@ int main(int argc, const char * argv[]) {
                 [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
             }
             assertTrue(tOK, "trusted client must connect cleanly with empty PIN");
+            while (!trustedClient.usingUDPTransport && dispatch_semaphore_wait(tUdpSem, DISPATCH_TIME_NOW) != 0) {
+                assertTrue([NSDate date].timeIntervalSince1970 < tDeadline.timeIntervalSince1970, "timeout waiting UDP after fast reconnect");
+                [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+            }
+            [trustedClient sendControlJSON:@{@"cmd": @"selftestGetInputStats"}];
+            while (dispatch_semaphore_wait(tStatsSem, DISPATCH_TIME_NOW) != 0) {
+                assertTrue([NSDate date].timeIntervalSince1970 < tDeadline.timeIntervalSince1970, "timeout waiting baseline stats");
+                [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+            }
+            tStatsStage = 1;
+            LDMousePayload rm = { .subtype = LDMouseMove, .normX = 0.5f, .normY = 0.5f };
+            LDKeyPayload rk = { .subtype = LDKeyDown, .keyCode = 49, .modifiers = 0 };
+            [trustedClient sendMouse:&rm];
+            [trustedClient sendKey:&rk];
+            usleep(50000);
+            [trustedClient sendControlJSON:@{@"cmd": @"selftestGetInputStats"}];
+            while (dispatch_semaphore_wait(tStatsSem, DISPATCH_TIME_NOW) != 0) {
+                assertTrue([NSDate date].timeIntervalSince1970 < tDeadline.timeIntervalSince1970, "timeout waiting post-reconnect input stats");
+                [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+            }
+            assertTrue(tStatsAfter >= tStatsBefore + 2,
+                       "fast reconnect (replaced_by_new_session) must reset UDP input seq & accept mouse+key events");
+            [client disconnect];
             [trustedClient disconnect];
-            printf("PASS: Trusted device reconnect with empty PIN (trustToken) verified\n");
+            printf("PASS: Trusted fast reconnect (replaced_by_new_session) & input continuity (%d->%d) verified\n",
+                   tStatsBefore, tStatsAfter);
         }
 
         [NSUserDefaults.standardUserDefaults removeObjectForKey:@"ld.client.trustTokens"];

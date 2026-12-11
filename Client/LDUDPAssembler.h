@@ -13,12 +13,16 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL independentFrames;
 
 - (void)reset;
+- (void)noteExternalKeyframeDelivered;
 
 - (nullable NSData *)ingestHeader:(const LDUdpHeader *)hdr
                           payload:(nullable const uint8_t *)payload
                     outIsKeyframe:(BOOL *)outIsKey
                    outTimestampMs:(uint32_t *)outTsMs
                   outNeedKeyframe:(BOOL *)outNeedKeyframe;
+
+- (nullable NSData *)popNextReadyFrameOutIsKeyframe:(BOOL *)outIsKey
+                                    outTimestampMs:(uint32_t *)outTsMs;
 
 @end
 

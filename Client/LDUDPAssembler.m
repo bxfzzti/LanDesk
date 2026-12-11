@@ -45,6 +45,7 @@ static void ld_slab_release(uint8_t *ptr) {
 
 typedef struct {
     BOOL           inUse;
+    BOOL           completed;
     uint32_t       frameId;
     uint32_t       timestampMs;
     uint16_t       dataCount;
@@ -58,6 +59,7 @@ typedef struct {
     uint64_t       fecMask;
     uint16_t       fecGroupLen[LD_ASM_FEC_GROUPS];
     uint16_t       fecOrigLenXor[LD_ASM_FEC_GROUPS];
+    uint16_t       fecPayloadLen[LD_ASM_FEC_GROUPS];
 } LDUDPSlot;
 
 static inline BOOL slot_has_shard(const LDUDPSlot *s, uint16_t idx) {
@@ -75,6 +77,7 @@ static inline void slot_set_shard(LDUDPSlot *s, uint16_t idx) {
 @property (nonatomic, assign, readwrite) uint32_t highestSeenFrameId;
 @property (nonatomic, assign, readwrite) uint64_t fecRecoveredPackets;
 @property (nonatomic, assign, readwrite) uint64_t droppedFrames;
+@property (nonatomic, assign) CFTimeInterval waitingSince;
 @end
 
 @implementation LDUDPAssembler
@@ -116,6 +119,18 @@ static inline void slot_set_shard(LDUDPSlot *s, uint16_t idx) {
     self.lastDeliveredFrameId = 0;
     self.highestSeenFrameId = 0;
     self.waitingForKeyframe = NO;
+    self.waitingSince = 0;
+}
+
+- (void)noteExternalKeyframeDelivered {
+    for (int i = 0; i < LD_ASM_SLOT_COUNT; i++) {
+        if (_slots[i].inUse) {
+            [self clearSlot:&_slots[i] releaseSlab:YES];
+        }
+    }
+    self.waitingForKeyframe = NO;
+    self.waitingSince = 0;
+    self.lastDeliveredFrameId = 0;
 }
 
 - (void)tryRecoverGroup:(uint16_t)groupIdx inSlot:(LDUDPSlot *)slot {
@@ -152,8 +167,15 @@ static inline void slot_set_shard(LDUDPSlot *s, uint16_t idx) {
 
     uint8_t *dst = slot->slab + (size_t)missingIdx * LD_UDP_MAX_CHUNK;
     const uint8_t *fecBytes = slot->fecBuf + (size_t)groupIdx * LD_UDP_MAX_CHUNK;
+    uint16_t fecLen = slot->fecPayloadLen[groupIdx];
     if (recoveredLen > 0) {
-        memcpy(dst, fecBytes, recoveredLen);
+        size_t copyLen = (recoveredLen < fecLen) ? recoveredLen : fecLen;
+        if (copyLen > 0) {
+            memcpy(dst, fecBytes, copyLen);
+        }
+        if (recoveredLen > copyLen) {
+            memset(dst + copyLen, 0, recoveredLen - copyLen);
+        }
         for (uint16_t j = 0; j < gLen; j++) {
             uint16_t idx = gStart + j;
             if (idx == missingIdx) continue;
@@ -172,6 +194,88 @@ static inline void slot_set_shard(LDUDPSlot *s, uint16_t idx) {
     self.fecRecoveredPackets += 1;
 }
 
+- (nullable NSData *)finalizeAndClearSlot:(LDUDPSlot *)slot
+                              outIsKeyframe:(BOOL *)outIsKey
+                             outTimestampMs:(uint32_t *)outTsMs {
+    uint32_t deliveredId = slot->frameId;
+    BOOL deliveredKey = slot->isKey;
+    uint32_t deliveredTs = slot->timestampMs;
+    uint16_t count = slot->dataCount;
+
+    size_t totalBytes = 0;
+    BOOL fastContiguous = YES;
+    for (uint16_t i = 0; i < count; i++) {
+        if (!slot_has_shard(slot, i)) {
+            [self clearSlot:slot releaseSlab:YES];
+            if (!self.independentFrames) {
+                self.waitingForKeyframe = YES;
+                self.waitingSince = CACurrentMediaTime();
+            }
+            self.droppedFrames += 1;
+            return nil;
+        }
+        uint16_t sl = slot->shardLens[i];
+        if (i + 1 < count && sl != LD_UDP_MAX_CHUNK) {
+            fastContiguous = NO;
+        }
+        totalBytes += sl;
+    }
+
+    uint8_t *slab = slot->slab;
+    if (!fastContiguous && totalBytes > 0) {
+        size_t writePos = 0;
+        for (uint16_t i = 0; i < count; i++) {
+            uint16_t sl = slot->shardLens[i];
+            size_t srcOff = (size_t)i * LD_UDP_MAX_CHUNK;
+            if (sl > 0 && writePos != srcOff) {
+                memmove(slab + writePos, slab + srcOff, sl);
+            }
+            writePos += sl;
+        }
+    }
+
+    // Detach slab ownership to zero-copy NSData
+    [self clearSlot:slot releaseSlab:NO];
+    for (int i = 0; i < LD_ASM_SLOT_COUNT; i++) {
+        if (_slots[i].inUse && _slots[i].frameId <= deliveredId) {
+            [self clearSlot:&_slots[i] releaseSlab:YES];
+        }
+    }
+
+    self.lastDeliveredFrameId = deliveredId;
+    if (!self.independentFrames) {
+        self.waitingForKeyframe = NO;
+        self.waitingSince = 0;
+    }
+    if (outIsKey) *outIsKey = deliveredKey;
+    if (outTsMs) *outTsMs = deliveredTs;
+
+    if (totalBytes == 0) {
+        ld_slab_release(slab);
+        return [NSData data];
+    }
+    return [[NSData alloc] initWithBytesNoCopy:slab
+                                        length:totalBytes
+                                   deallocator:^(void *bytes, NSUInteger length) {
+        (void)length;
+        ld_slab_release((uint8_t *)bytes);
+    }];
+}
+
+- (nullable NSData *)popNextReadyFrameOutIsKeyframe:(BOOL *)outIsKey
+                                    outTimestampMs:(uint32_t *)outTsMs {
+    if (self.waitingForKeyframe || self.lastDeliveredFrameId == 0) {
+        return nil;
+    }
+    uint32_t targetId = self.lastDeliveredFrameId + 1;
+    for (int i = 0; i < LD_ASM_SLOT_COUNT; i++) {
+        if (_slots[i].inUse && _slots[i].completed && _slots[i].frameId == targetId) {
+            return [self finalizeAndClearSlot:&_slots[i] outIsKeyframe:outIsKey outTimestampMs:outTsMs];
+        }
+    }
+    return nil;
+}
+
 - (nullable NSData *)ingestHeader:(const LDUdpHeader *)hdr
                           payload:(nullable const uint8_t *)payload
                     outIsKeyframe:(BOOL *)outIsKey
@@ -185,8 +289,13 @@ static inline void slot_set_shard(LDUDPSlot *s, uint16_t idx) {
     if (hdr->payloadLen > LD_UDP_MAX_CHUNK) return nil;
     if (hdr->payloadLen > 0 && !payload) return nil;
 
+    CFTimeInterval now = CACurrentMediaTime();
     BOOL incomingIsKey = ((hdr->flags & 1) != 0);
     if (!self.independentFrames && self.waitingForKeyframe && !incomingIsKey) {
+        if (self.waitingSince > 0 && (now - self.waitingSince) >= 0.45) {
+            self.waitingSince = now;
+            if (outNeedKeyframe) *outNeedKeyframe = YES;
+        }
         return nil;
     }
 
@@ -194,7 +303,6 @@ static inline void slot_set_shard(LDUDPSlot *s, uint16_t idx) {
         self.highestSeenFrameId = hdr->frameId;
     }
 
-    CFTimeInterval now = CACurrentMediaTime();
     LDUDPSlot *slot = NULL;
     int freeIdx = -1;
     int oldestIdx = 0;
@@ -207,17 +315,28 @@ static inline void slot_set_shard(LDUDPSlot *s, uint16_t idx) {
             if (freeIdx < 0) freeIdx = i;
             continue;
         }
-        uint32_t seqWindow = _slots[i].isKey ? 8u : 3u;
+        uint32_t seqWindow = (_slots[i].isKey || _slots[i].completed) ? 8u : 3u;
         BOOL tooOldBySeq = (_slots[i].frameId + seqWindow < self.highestSeenFrameId);
-        CFTimeInterval maxAge = _slots[i].isKey ? 0.250 : 0.090;
+        CFTimeInterval maxAge = (_slots[i].isKey || _slots[i].completed) ? 0.250 : 0.090;
         BOOL tooOldByTime = ((now - _slots[i].createdAt) > maxAge);
         if (tooOldBySeq || tooOldByTime) {
-            if (!self.independentFrames && _slots[i].frameId > self.lastDeliveredFrameId && !self.waitingForKeyframe) {
-                self.waitingForKeyframe = YES;
-                if (outNeedKeyframe) *outNeedKeyframe = YES;
-            }
-            self.droppedFrames += 1;
+            uint32_t expiredId = _slots[i].frameId;
+            BOOL wasCompleted = _slots[i].completed;
+            BOOL expiredPending = (!self.independentFrames && !wasCompleted && expiredId > self.lastDeliveredFrameId);
             [self clearSlot:&_slots[i] releaseSlab:YES];
+            if (!wasCompleted) {
+                self.droppedFrames += 1;
+            }
+            if (expiredPending) {
+                self.waitingForKeyframe = YES;
+                self.waitingSince = now;
+                if (outNeedKeyframe) *outNeedKeyframe = YES;
+                for (int j = 0; j < LD_ASM_SLOT_COUNT; j++) {
+                    if (_slots[j].inUse && _slots[j].completed && !_slots[j].isKey && _slots[j].frameId > expiredId) {
+                        [self clearSlot:&_slots[j] releaseSlab:YES];
+                    }
+                }
+            }
             if (freeIdx < 0) freeIdx = i;
             continue;
         }
@@ -238,11 +357,14 @@ static inline void slot_set_shard(LDUDPSlot *s, uint16_t idx) {
         int useIdx = freeIdx;
         if (useIdx < 0) {
             int victimIdx = (oldestNonKeyIdx >= 0) ? oldestNonKeyIdx : oldestIdx;
-            if (!self.independentFrames && _slots[victimIdx].frameId > self.lastDeliveredFrameId && !self.waitingForKeyframe) {
+            if (!self.independentFrames && !_slots[victimIdx].completed && _slots[victimIdx].frameId > self.lastDeliveredFrameId) {
                 self.waitingForKeyframe = YES;
+                self.waitingSince = now;
                 if (outNeedKeyframe) *outNeedKeyframe = YES;
             }
-            self.droppedFrames += 1;
+            if (!_slots[victimIdx].completed) {
+                self.droppedFrames += 1;
+            }
             [self clearSlot:&_slots[victimIdx] releaseSlab:YES];
             useIdx = victimIdx;
         }
@@ -250,11 +372,16 @@ static inline void slot_set_shard(LDUDPSlot *s, uint16_t idx) {
         uint8_t *slab = ld_slab_acquire();
         if (!slab) return nil;
         slot->inUse = YES;
+        slot->completed = NO;
         slot->frameId = hdr->frameId;
         slot->timestampMs = hdr->timestampMs;
-        slot->isKey = ((hdr->flags & 1) != 0);
+        slot->isKey = incomingIsKey;
         slot->createdAt = now;
         slot->slab = slab;
+    }
+
+    if (slot->completed) {
+        return nil;
     }
 
     if (hdr->type == LDUdpVideoChunk || hdr->type == LDUdpDirtyTileChunk) {
@@ -297,6 +424,7 @@ static inline void slot_set_shard(LDUDPSlot *s, uint16_t idx) {
             slot->fecMask |= (1ULL << groupIdx);
             slot->fecGroupLen[groupIdx] = gLen;
             slot->fecOrigLenXor[groupIdx] = hdr->origLen;
+            slot->fecPayloadLen[groupIdx] = hdr->payloadLen;
             [self tryRecoverGroup:groupIdx inSlot:slot];
         }
     } else {
@@ -306,21 +434,20 @@ static inline void slot_set_shard(LDUDPSlot *s, uint16_t idx) {
     if (slot->dataCount > 0 && slot->receivedCount >= slot->dataCount) {
         uint32_t deliveredId = slot->frameId;
         BOOL deliveredKey = slot->isKey;
-        uint32_t deliveredTs = slot->timestampMs;
-        uint16_t count = slot->dataCount;
 
         if (!self.independentFrames && !deliveredKey &&
             (self.waitingForKeyframe || (self.lastDeliveredFrameId != 0 && deliveredId != self.lastDeliveredFrameId + 1))) {
-            BOOL hasPendingEarlierKey = NO;
-            for (int i = 0; i < LD_ASM_SLOT_COUNT; i++) {
-                if (_slots[i].inUse && _slots[i].isKey && _slots[i].frameId < deliveredId) {
-                    hasPendingEarlierKey = YES;
-                    break;
+            BOOL hasPendingEarlierFrame = NO;
+            if (!self.waitingForKeyframe) {
+                for (int i = 0; i < LD_ASM_SLOT_COUNT; i++) {
+                    if (_slots[i].inUse && !_slots[i].completed && _slots[i].frameId < deliveredId) {
+                        hasPendingEarlierFrame = YES;
+                        break;
+                    }
                 }
             }
-            if (hasPendingEarlierKey) {
-                [self clearSlot:slot releaseSlab:YES];
-                self.droppedFrames += 1;
+            if (hasPendingEarlierFrame) {
+                slot->completed = YES;
                 return nil;
             }
             [self clearSlot:slot releaseSlab:YES];
@@ -330,67 +457,13 @@ static inline void slot_set_shard(LDUDPSlot *s, uint16_t idx) {
                 }
             }
             self.waitingForKeyframe = YES;
+            self.waitingSince = now;
             self.droppedFrames += 1;
             if (outNeedKeyframe) *outNeedKeyframe = YES;
             return nil;
         }
 
-        size_t totalBytes = 0;
-        BOOL fastContiguous = YES;
-        for (uint16_t i = 0; i < count; i++) {
-            if (!slot_has_shard(slot, i)) {
-                [self clearSlot:slot releaseSlab:YES];
-                if (!self.independentFrames) {
-                    self.waitingForKeyframe = YES;
-                    if (outNeedKeyframe) *outNeedKeyframe = YES;
-                }
-                self.droppedFrames += 1;
-                return nil;
-            }
-            uint16_t sl = slot->shardLens[i];
-            if (i + 1 < count && sl != LD_UDP_MAX_CHUNK) {
-                fastContiguous = NO;
-            }
-            totalBytes += sl;
-        }
-
-        uint8_t *slab = slot->slab;
-        if (!fastContiguous && totalBytes > 0) {
-            size_t writePos = 0;
-            for (uint16_t i = 0; i < count; i++) {
-                uint16_t sl = slot->shardLens[i];
-                size_t srcOff = (size_t)i * LD_UDP_MAX_CHUNK;
-                if (sl > 0 && writePos != srcOff) {
-                    memmove(slab + writePos, slab + srcOff, sl);
-                }
-                writePos += sl;
-            }
-        }
-
-        // Detach slab ownership to zero-copy NSData
-        [self clearSlot:slot releaseSlab:NO];
-        for (int i = 0; i < LD_ASM_SLOT_COUNT; i++) {
-            if (_slots[i].inUse && _slots[i].frameId <= deliveredId) {
-                [self clearSlot:&_slots[i] releaseSlab:YES];
-            }
-        }
-
-        self.lastDeliveredFrameId = deliveredId;
-        if (!self.independentFrames) {
-            self.waitingForKeyframe = NO;
-        }
-        if (outIsKey) *outIsKey = deliveredKey;
-        if (outTsMs) *outTsMs = deliveredTs;
-
-        if (totalBytes == 0) {
-            ld_slab_release(slab);
-            return [NSData data];
-        }
-        return [[NSData alloc] initWithBytesNoCopy:slab
-                                            length:totalBytes
-                                       deallocator:^(void *bytes, NSUInteger length) {
-            ld_slab_release((uint8_t *)bytes);
-        }];
+        return [self finalizeAndClearSlot:slot outIsKeyframe:outIsKey outTimestampMs:outTsMs];
     }
 
     return nil;

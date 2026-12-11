@@ -213,6 +213,9 @@
 @property (nonatomic, assign) BOOL autoCoolAppliedForSW;
 @property (nonatomic, assign) BOOL autoHevcFallbackSent;
 @property (nonatomic, strong, nullable) NSData *pendingVideoConfig;
+@property (nonatomic, strong) NSMutableArray<NSDictionary *> *pendingEarlyVideoFrames;
+@property (nonatomic, strong, nullable) id<NSObject> appNapActivity;
+@property (nonatomic, assign) BOOL pendingFullScreenTeardown;
 @property (nonatomic, assign) int heartbeatTicks;
 
 // Auto-reconnect state
@@ -248,6 +251,7 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
     [self setupAppMenu];
 
     self.discoveredHosts = @[];
+    self.pendingEarlyVideoFrames = [NSMutableArray array];
     self.network = [[LDNetworkClient alloc] init];
     self.audioPlayer = [[LDAudioPlayer alloc] init];
     self.grabber = [[LDShortcutGrabber alloc] init];
@@ -262,7 +266,22 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
     [self.network startBrowsing];
 }
 
+- (void)endAppNapActivity {
+    if (self.appNapActivity) {
+        [NSProcessInfo.processInfo endActivity:self.appNapActivity];
+        self.appNapActivity = nil;
+    }
+}
+
+- (void)beginAppNapActivity {
+    if (!self.appNapActivity) {
+        NSActivityOptions opts = NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical;
+        self.appNapActivity = [NSProcessInfo.processInfo beginActivityWithOptions:opts reason:@"LanDesk remote desktop session"];
+    }
+}
+
 - (void)applicationWillTerminate:(NSNotification *)notification {
+    [self endAppNapActivity];
     [self.grabber stop];
     [self.clipboardSync stop];
     [self.audioPlayer stop];
@@ -414,7 +433,9 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 if (self.userInitiatedDisconnect) return;
                 [self updateClientBackingResolution];
-                self.network.requestedMaxCaptureWidth = self.sessionCoolMode ? 1920 : 0;
+                if (self.sessionCoolMode) {
+                    self.network.requestedMaxCaptureWidth = 1920;
+                }
                 if (self.lastManualHost.length > 0) {
                     [self.network connectToHost:self.lastManualHost port:self.lastManualPort pin:self.lastPin bitrateMbps:self.lastBitrateMbps fps:self.lastFps audioEnabled:self.lastAudioOn];
                 } else {
@@ -450,6 +471,7 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
             view = self.videoView;
             if (!view) {
                 self.pendingVideoConfig = cfg;
+                [self.pendingEarlyVideoFrames removeAllObjects];
             }
         }
         if (view) {
@@ -460,7 +482,22 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
     };
 
     self.network.onVideoFrame = ^(NSData *frame, BOOL isKey, uint32_t tsMs) {
-        [weakSelf.videoView enqueueVideoFrame:frame isKeyframe:isKey tsMs:tsMs];
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+        LDVideoView *view = nil;
+        @synchronized(self) {
+            view = self.videoView;
+            if (!view) {
+                if (isKey) {
+                    [self.pendingEarlyVideoFrames removeAllObjects];
+                    [self.pendingEarlyVideoFrames addObject:@{@"data": frame, @"key": @YES, @"ts": @(tsMs)}];
+                } else if (self.pendingEarlyVideoFrames.count > 0 && self.pendingEarlyVideoFrames.count < 4) {
+                    [self.pendingEarlyVideoFrames addObject:@{@"data": frame, @"key": @NO, @"ts": @(tsMs)}];
+                }
+                return;
+            }
+        }
+        [view enqueueVideoFrame:frame isKeyframe:isKey tsMs:tsMs];
     };
 
     self.network.onAudioPCM = ^(NSData *pcm, uint32_t tsMs) {
@@ -523,6 +560,9 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
 
     self.grabber.onKeyPayload = ^(LDKeyPayload key) {
         [weakSelf.network sendKey:&key];
+    };
+    self.grabber.onFlagsSynced = ^(uint32_t mods) {
+        [weakSelf.videoView syncModifiersFromGrabber:(uint64_t)mods];
     };
 
     self.grabber.onGrabStateChanged = ^(BOOL active, BOOL needsPerm) {
@@ -791,6 +831,7 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
     self.lastAudioOn = audioOn;
     [self updateClientBackingResolution];
     self.network.requestedMaxCaptureWidth = self.sessionCoolMode ? 1920 : 0;
+    [self beginAppNapActivity];
 
     if (manualIP.length > 0) {
         self.lastEndpoint = nil;
@@ -839,6 +880,8 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
 }
 
 - (void)openSessionWindowWithResolution:(CGSize)remoteRes {
+    self.pendingFullScreenTeardown = NO;
+    [self beginAppNapActivity];
     BOOL wasBuilt = (self.sessionWindow != nil);
     if (!wasBuilt) {
         [self buildSessionWindow];
@@ -859,12 +902,25 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
     }
 
     NSData *queuedCfg = nil;
+    NSArray<NSDictionary *> *queuedFrames = nil;
     @synchronized(self) {
         queuedCfg = self.pendingVideoConfig;
         self.pendingVideoConfig = nil;
+        if (self.pendingEarlyVideoFrames.count > 0) {
+            queuedFrames = [self.pendingEarlyVideoFrames copy];
+            [self.pendingEarlyVideoFrames removeAllObjects];
+        }
     }
-    if (queuedCfg) {
-        [self.videoView applyVideoConfig:queuedCfg];
+    if (queuedCfg || queuedFrames.count > 0) {
+        LDVideoView *view = self.videoView;
+        [self.network dispatchOnVideoQueue:^{
+            if (queuedCfg) {
+                [view applyVideoConfig:queuedCfg];
+            }
+            for (NSDictionary *f in queuedFrames) {
+                [view enqueueVideoFrame:f[@"data"] isKeyframe:[f[@"key"] boolValue] tsMs:[f[@"ts"] unsignedIntValue]];
+            }
+        }];
     }
     self.heartbeatTicks = 0;
 
@@ -938,7 +994,7 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
         [weakSelf.network sendKey:&k];
     };
     self.videoView.onNeedKeyframe = ^{
-        [weakSelf.network sendControlJSON:@{@"cmd": @"requestKeyframe"}];
+        [weakSelf.network requestKeyframeThrottled];
     };
     self.videoView.onStatsUpdated = ^(int fps, double mbps) {
         __strong typeof(weakSelf) self = weakSelf;
@@ -1214,6 +1270,11 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
 
 - (void)windowDidExitFullScreen:(NSNotification *)notification {
     if (notification.object == self.sessionWindow) {
+        if (self.pendingFullScreenTeardown) {
+            self.pendingFullScreenTeardown = NO;
+            [self.sessionWindow orderOut:nil];
+            return;
+        }
         [self refreshHudButtons];
         [self layoutHudPill];
         [self restoreVideoFocus];
@@ -1227,20 +1288,32 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
 }
 
 - (void)teardownSessionAndShowLauncherWithMessage:(NSString *)msg {
+    [self endAppNapActivity];
     self.videoView.hideLocalCursor = NO;
+    [self.videoView clearDisplay];
+    @synchronized(self) {
+        self.pendingVideoConfig = nil;
+        [self.pendingEarlyVideoFrames removeAllObjects];
+    }
     self.hudExpanded = NO;
     self.hudBar.hidden = YES;
+    self.hudPill.hidden = NO;
     [self.grabber stop];
     [self.clipboardSync stop];
     [self.audioPlayer stop];
     [self.hudHideTimer invalidate];
     self.hudHideTimer = nil;
 
-    [self.sessionWindow orderOut:nil];
     self.connectBtn.enabled = YES;
     self.launcherStatus.textColor = NSColor.secondaryLabelColor;
     self.launcherStatus.stringValue = msg;
     [self.launcherWindow makeKeyAndOrderFront:nil];
+    if (self.sessionWindow && (self.sessionWindow.styleMask & NSWindowStyleMaskFullScreen) != 0) {
+        self.pendingFullScreenTeardown = YES;
+        [self.sessionWindow toggleFullScreen:nil];
+    } else {
+        [self.sessionWindow orderOut:nil];
+    }
 }
 
 #pragma mark - HUD Actions & Feedback
@@ -1281,6 +1354,7 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
     self.hudBar.state = NSVisualEffectStateActive;
     self.hudBar.alphaValue = 1.0;
     self.hudBar.hidden = NO;
+    self.hudPill.hidden = YES;
     [self updateTelemetryText];
     [self.hudPill updateCompactFps:self.currentFps expanded:YES];
     [self scheduleHudAutoHide];
@@ -1290,6 +1364,7 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
     [self.hudHideTimer invalidate];
     self.hudHideTimer = nil;
     self.hudExpanded = NO;
+    self.hudPill.hidden = NO;
     [self updateHudBarAnchor];
     [self.hudPill updateCompactFps:self.currentFps expanded:NO];
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
@@ -1400,6 +1475,7 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
 
 - (void)toggleAudio {
     self.sessionAudioMuted = !self.sessionAudioMuted;
+    self.lastAudioOn = !self.sessionAudioMuted;
     self.audioPlayer.muted = self.sessionAudioMuted;
     if (!self.sessionAudioMuted) {
         [self.audioPlayer start];
@@ -1414,6 +1490,7 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
     const int vals[5] = {10, 15, 25, 35, 50};
     NSInteger idx = MAX(0, MIN(4, self.hudBitratePopup.indexOfSelectedItem));
     self.sessionCoolMode = NO;
+    self.lastBitrateMbps = vals[idx];
     [NSUserDefaults.standardUserDefaults setBool:NO forKey:kPrefCoolMode];
     [self.network sendControlJSON:@{@"cmd": @"setQuality", @"bitrateMbps": @(vals[idx])}];
     [self refreshHudButtons];
@@ -1424,6 +1501,7 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
 
 - (void)toggleHudFps {
     self.sessionFps = (self.sessionFps == 30) ? 60 : 30;
+    self.lastFps = self.sessionFps;
     self.sessionCoolMode = NO;
     [NSUserDefaults.standardUserDefaults setBool:NO forKey:kPrefCoolMode];
     [self.network sendControlJSON:@{@"cmd": @"setQuality", @"fps": @(self.sessionFps)}];
@@ -1440,21 +1518,23 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
     }
     if (enabled) {
         self.sessionFps = 30;
+        self.lastFps = 30;
+        self.lastBitrateMbps = 10;
         [self.hudResPopup selectItemAtIndex:1];
         [self.hudBitratePopup selectItemAtIndex:0];
         self.network.requestedMaxCaptureWidth = 1920;
-        [self.network sendControlJSON:@{@"cmd": @"setResolution", @"maxWidth": @1920}];
-        [self.network sendControlJSON:@{@"cmd": @"setQuality", @"bitrateMbps": @10, @"fps": @30}];
+        [self.network sendControlJSON:@{@"cmd": @"setQuality", @"bitrateMbps": @10, @"fps": @30, @"maxWidth": @1920}];
         if (showToast) {
             [self showToast:@"❄️ 已开启清凉省电模式（1080/1200p · 30fps · 10M，大幅降温）" duration:3.0];
         }
     } else {
         self.sessionFps = 60;
+        self.lastFps = 60;
+        self.lastBitrateMbps = 25;
         [self.hudResPopup selectItemAtIndex:0];
         [self.hudBitratePopup selectItemAtIndex:2];
         self.network.requestedMaxCaptureWidth = 0;
-        [self.network sendControlJSON:@{@"cmd": @"setResolution", @"maxWidth": @0}];
-        [self.network sendControlJSON:@{@"cmd": @"setQuality", @"bitrateMbps": @25, @"fps": @60}];
+        [self.network sendControlJSON:@{@"cmd": @"setQuality", @"bitrateMbps": @25, @"fps": @60, @"maxWidth": @0}];
         if (showToast) {
             [self showToast:@"已切回原生高清流畅模式（原生分辨率 · 60fps · 25M）" duration:2.5];
         }
@@ -1536,8 +1616,14 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
 }
 
 - (void)toggleRemoteCursor {
+    if (self.sessionCursorPlane) {
+        [self showToast:@"当前已启用硬件光标平面（0 延迟独立光标）" duration:2.2];
+        [self restoreVideoFocus];
+        [self showHudTemporarily];
+        return;
+    }
     self.sessionRemoteCursor = !self.sessionRemoteCursor;
-    self.videoView.hideLocalCursor = self.sessionCursorPlane ? NO : self.sessionRemoteCursor;
+    self.videoView.hideLocalCursor = self.sessionRemoteCursor;
     [self.network sendControlJSON:@{@"cmd": @"setRemoteCursor", @"enabled": @(self.sessionRemoteCursor)}];
     [self refreshHudButtons];
     [self showToast:(self.sessionRemoteCursor ? @"已切换为远端系统光标（本地隐藏防重影）" : @"已切换为 0 延迟本地光标") duration:2.2];

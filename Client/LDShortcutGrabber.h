@@ -8,6 +8,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, weak, nullable) NSWindow *targetWindow;
 @property (nonatomic, readonly) BOOL grabActive;
 @property (nonatomic, copy, nullable) void (^onKeyPayload)(LDKeyPayload payload);
+@property (nonatomic, copy, nullable) void (^onFlagsSynced)(uint32_t modifiers);
 @property (nonatomic, copy, nullable) void (^onGrabStateChanged)(BOOL active, BOOL needsPermission);
 @property (nonatomic, copy, nullable) void (^onToggleHudHotkey)(void);
 

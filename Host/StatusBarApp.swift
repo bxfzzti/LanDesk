@@ -350,14 +350,13 @@ final class HostPopoverController: NSViewController {
         let values = [10, 15, 25, 35, 50]
         let idx = max(0, min(values.count - 1, bitratePopup.indexOfSelectedItem))
         config.bitrateMbps = values[idx]
-        server.reconfigureMedia()
+        server.updateBitrateLive(values[idx])
     }
 
     @objc private func changeResolution() {
         let values = [1920, 2560, 2880, 3840]
         let idx = max(0, min(values.count - 1, resPopup.indexOfSelectedItem))
-        config.maxCaptureWidth = values[idx]
-        server.reconfigureMedia()
+        server.setHostMaxCaptureWidth(values[idx])
     }
 
     @objc private func changeFps() {

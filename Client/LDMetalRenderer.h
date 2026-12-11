@@ -13,6 +13,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign, readonly) NSUInteger canvasWidth;
 @property (nonatomic, assign, readonly) NSUInteger canvasHeight;
 @property (nonatomic, assign) BOOL fillScreen;
+@property (atomic, assign) BOOL windowOccluded;
 @property (nonatomic, copy, nullable) void (^onRenderFailure)(void);
 
 + (nullable id<MTLDevice>)preferredMetalDevice;

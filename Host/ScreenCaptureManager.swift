@@ -33,7 +33,7 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         var result: [DisplayInfo] = []
         var fallbackIndex = 1
         for d in content.displays {
-            if excludedID != 0 && (d.displayID == excludedID || CGDisplayMirrorsDisplay(d.displayID) == excludedID) {
+            if excludedID != 0 && d.displayID == excludedID {
                 continue
             }
             if seen.contains(d.displayID) { continue }
@@ -61,6 +61,7 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
     private var silentAudioStreak: Int = 0
     private let pacingLock = NSLock()
     private var lastInputAtNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    private var lastAudioActiveAtNs: UInt64 = 0
     private var lastEncodedFrameAtNs: UInt64 = 0
     private var configuredFps: Int = 60
     private var forceNextFrame: Bool = false
@@ -70,6 +71,7 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
 
     var onVideoFrame: ((CVPixelBuffer, CMTime, UInt32, [CGRect]) -> Void)?
     var onAudioPCM: ((Data, UInt32) -> Void)?
+    var onAudioSilence: (() -> Void)?
     var onError: ((String) -> Void)?
 
     private func setActiveFilter(_ filter: SCContentFilter, showCursor: Bool, scalesToFit: Bool) {
@@ -303,6 +305,25 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
             guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
             let nowNs = DispatchTime.now().uptimeNanoseconds
+            var extractedDirty: [CGRect] = []
+            if let dirtyRaw = info[.dirtyRects] as? [Any], !dirtyRaw.isEmpty {
+                extractedDirty.reserveCapacity(dirtyRaw.count)
+                for item in dirtyRaw {
+                    if let dict = item as? NSDictionary,
+                       let r = CGRect(dictionaryRepresentation: dict as CFDictionary) {
+                        extractedDirty.append(r)
+                    } else if let val = item as? NSValue {
+                        extractedDirty.append(val.rectValue)
+                    }
+                }
+            }
+            var dirtyArea: Double = 0.0
+            for r in extractedDirty where r.width > 0 && r.height > 0 {
+                dirtyArea += Double(r.width * r.height)
+            }
+            let logicalArea = Double(max(1, logicalWidth * logicalHeight))
+            let significantMotion = (dirtyArea >= logicalArea * 0.01)
+
             pacingLock.lock()
             let forced = forceNextFrame
             if forced {
@@ -315,26 +336,15 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
                     pacingLock.unlock()
                     return
                 }
-                let allow = Self.shouldEmitFrame(nowNs: nowNs, lastInputNs: lastInputAtNs, lastEmitNs: lastEncodedFrameAtNs, configuredFps: configuredFps)
+                let audioRecent = (lastAudioActiveAtNs > 0 && nowNs >= lastAudioActiveAtNs && (nowNs - lastAudioActiveAtNs) < 2_000_000_000)
+                let activityNs = (significantMotion || audioRecent) ? nowNs : lastInputAtNs
+                let allow = Self.shouldEmitFrame(nowNs: nowNs, lastInputNs: activityNs, lastEmitNs: lastEncodedFrameAtNs, configuredFps: configuredFps)
                 if allow {
                     lastEncodedFrameAtNs = nowNs
                 }
                 pacingLock.unlock()
                 if !allow {
                     return
-                }
-            }
-
-            var extractedDirty: [CGRect] = []
-            if let dirtyRaw = info[.dirtyRects] as? [Any], !dirtyRaw.isEmpty {
-                extractedDirty.reserveCapacity(dirtyRaw.count)
-                for item in dirtyRaw {
-                    if let dict = item as? NSDictionary,
-                       let r = CGRect(dictionaryRepresentation: dict as CFDictionary) {
-                        extractedDirty.append(r)
-                    } else if let val = item as? NSValue {
-                        extractedDirty.append(val.rectValue)
-                    }
                 }
             }
 
@@ -414,11 +424,18 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         if Self.isSilentPCM(pcm) {
             silentAudioStreak += 1
+            if silentAudioStreak == 26 {
+                onAudioSilence?()
+            }
             if silentAudioStreak > 25 {
                 return
             }
         } else {
             silentAudioStreak = 0
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            pacingLock.lock()
+            lastAudioActiveAtNs = nowNs
+            pacingLock.unlock()
         }
         onAudioPCM?(pcm, currentTimestampMs())
     }

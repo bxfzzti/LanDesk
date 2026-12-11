@@ -257,8 +257,8 @@ private func runHostComponentSelfTests(h264OutPath: String) -> Int32 {
     let gUp2880 = HostServer.computeVirtualDisplayGeometry(clientW: 2560, clientH: 1600, clientScale: 2.0, userMaxW: 2880)
     assertHost(gUp2880.width == 2880 && gUp2880.height == 1800 && gUp2880.hiDPI, "Manual 2880p on 2560x1600 @ 2x -> 2880x1800 HiDPI")
     let gUp4k = HostServer.computeVirtualDisplayGeometry(clientW: 2560, clientH: 1600, clientScale: 2.0, userMaxW: 3840)
-    assertHost(gUp4k.width == 3840 && gUp4k.height == 2400 && gUp4k.hiDPI, "Manual 4K on 2560x1600 @ 2x -> 3840x2400 HiDPI")
-    print("PASS: Host Universal VirtualDisplay geometry matrix (1366x768, 1440x900, 2560x1440@1x, 2880x1800, 5K->4K, Ultrawide) verified")
+    assertHost(gUp4k.width == 3686 && gUp4k.height == 2304 && gUp4k.hiDPI, "Manual 4K on 2560x1600 @ 2x -> 3686x2304 HiDPI (within 2304 HW limit)")
+    print("PASS: Host Universal VirtualDisplay geometry matrix (1366x768, 1440x900, 2560x1440@1x, 2880x1800, 3686x2304, 5K->4K, Ultrawide) verified")
 
     // 1e. Verify HEVC + H.264 encode in both sRGB and native ITU_R_709_2 (Metal) TransferFunction modes
     do {

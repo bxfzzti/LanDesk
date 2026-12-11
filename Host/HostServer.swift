@@ -101,6 +101,7 @@ final class HostServer: @unchecked Sendable {
     private var selectedDisplayID: CGDirectDisplayID = 0
     private var pendingIssuedTrustToken: String? = nil
     private var sleepAssertionID: IOPMAssertionID = 0
+    private var processActivity: NSObjectProtocol?
     private var lastWakeAtNs: UInt64 = 0
     private var lastReportedScreenLocked: Bool? = nil
     private var lastReportedSecureInput: Bool? = nil
@@ -218,6 +219,9 @@ final class HostServer: @unchecked Sendable {
     }
 
     private func setupCallbacks() {
+        capture.onAudioSilence = { [weak self] in
+            self?.audioEncoder.reset()
+        }
         udpSocket.onHandshakeActivated = { [weak self] in
             guard let self = self else { return }
             self.udpStateLock.lock()
@@ -585,6 +589,13 @@ final class HostServer: @unchecked Sendable {
         udpSocket.stop()
         actualUdpPort = 0
         resetUdpSession()
+        inputQueue.async { [weak self] in
+            self?.injector.resetState()
+            self?.lastUdpMouseSeq = 0
+            self?.hasLastUdpMouseSeq = false
+            self?.lastUdpKeySeq = 0
+            self?.hasLastUdpKeySeq = false
+        }
         let pending = Array(pendingSessions.values)
         pendingSessions.removeAll()
         for p in pending {
@@ -620,11 +631,21 @@ final class HostServer: @unchecked Sendable {
 
     func setVirtualDisplayEnabled(_ enabled: Bool) {
         config.virtualDisplayEnabled = enabled
-        if !enabled {
-            virtualDisplay.disable()
-            status.virtualDisplayActive = false
-        }
-        reconfigureMedia()
+        reconfigureMedia(reason: "setVirtualDisplay:\(enabled)")
+    }
+
+    func updateBitrateLive(_ mbps: Int) {
+        let clamped = max(4, min(60, mbps))
+        config.bitrateMbps = clamped
+        encoder.updateBitrate(clamped)
+    }
+
+    func setHostMaxCaptureWidth(_ maxWidth: Int) {
+        let valid = [0, 1280, 1440, 1920, 2560, 2880, 3840]
+        let mw = valid.contains(maxWidth) ? maxWidth : 3840
+        explicitUserMaxWidth = mw == 0 ? 0 : mw
+        config.maxCaptureWidth = mw == 0 ? 3840 : mw
+        reconfigureMedia(reason: "hostMenu:\(mw)")
     }
 
     func setClipboardEnabled(_ enabled: Bool) {
@@ -660,7 +681,14 @@ final class HostServer: @unchecked Sendable {
     }
 
     private func acquireSleepAssertion() {
-        guard !selfTestMode, sleepAssertionID == 0 else { return }
+        guard !selfTestMode else { return }
+        if processActivity == nil {
+            processActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                reason: "LanDesk Host active remote desktop session"
+            )
+        }
+        guard sleepAssertionID == 0 else { return }
         var aid: IOPMAssertionID = 0
         let reason = "LanDesk active remote desktop session" as CFString
         let type = kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString
@@ -670,6 +698,10 @@ final class HostServer: @unchecked Sendable {
     }
 
     private func releaseSleepAssertion() {
+        if let act = processActivity {
+            ProcessInfo.processInfo.endActivity(act)
+            processActivity = nil
+        }
         guard sleepAssertionID != 0 else { return }
         IOPMAssertionRelease(sleepAssertionID)
         sleepAssertionID = 0
@@ -715,7 +747,7 @@ final class HostServer: @unchecked Sendable {
     static func computeVirtualDisplayGeometry(clientW: Int, clientH: Int, clientScale: Double, userMaxW: Int) -> (width: Int, height: Int, hiDPI: Bool) {
         let cw = Double(max(1, clientW))
         let ch = Double(max(1, clientH))
-        let capH = 2400.0
+        let capH = 2304.0
         let scale: Double
         if userMaxW > 0 {
             let targetW = Double(max(1024, min(3840, userMaxW)))
@@ -768,9 +800,13 @@ final class HostServer: @unchecked Sendable {
         audioCodecAACELD = false
         lastReportedScreenLocked = nil
         lastReportedSecureInput = nil
+        preferredClientPixelWidth = 0
+        preferredClientPixelHeight = 0
         preferredClientScaleFactor = 0.0
         preferredClientPhysWidthMm = 0.0
         preferredClientPhysHeightMm = 0.0
+        explicitUserMaxWidth = 0
+        selectedDisplayID = 0
         heartbeatTicks = 0
         captureRestartCount = 0
         status.clientName = nil
@@ -795,16 +831,25 @@ final class HostServer: @unchecked Sendable {
         releaseSleepAssertion()
         if !selfTestMode {
             encoder.invalidate()
-            virtualDisplay.disable()
-            status.virtualDisplayActive = false
             pipelineTask = Task { [weak self] in
                 _ = await prev?.value
                 await self?.capture.stop()
+                self?.virtualDisplay.disable()
+                self?.networkQueue.async {
+                    self?.status.virtualDisplayActive = false
+                }
             }
         } else {
             pipelineTask = nil
         }
         resetUdpSession()
+        inputQueue.async { [weak self] in
+            self?.injector.resetState()
+            self?.lastUdpMouseSeq = 0
+            self?.hasLastUdpMouseSeq = false
+            self?.lastUdpKeySeq = 0
+            self?.hasLastUdpKeySeq = false
+        }
     }
 
     private func disconnectActiveClient() {
@@ -822,8 +867,9 @@ final class HostServer: @unchecked Sendable {
         case LDMsgPing:
             sess.send(type: UInt8(LDMsgPong.rawValue), flags: 0, payload: payload, tsMs: header.timestampMs, isVideoDelta: false)
         case LDMsgMouseEvent:
-            guard sess.authenticated, !selfTestMode else { return }
+            guard sess.authenticated else { return }
             recvInputEvents += 1
+            guard !selfTestMode else { return }
             capture.noteUserInput()
             inputQueue.async { [weak self] in
                 guard let self = self else { return }
@@ -842,8 +888,9 @@ final class HostServer: @unchecked Sendable {
                 }
             }
         case LDMsgKeyEvent:
-            guard sess.authenticated, !selfTestMode else { return }
+            guard sess.authenticated else { return }
             recvInputEvents += 1
+            guard !selfTestMode else { return }
             capture.noteUserInput()
             inputQueue.async { [weak self] in
                 guard let self = self else { return }
@@ -1067,6 +1114,13 @@ final class HostServer: @unchecked Sendable {
         status.clientName = clientName
 
         resetUdpSession()
+        inputQueue.async { [weak self] in
+            self?.injector.resetState()
+            self?.lastUdpMouseSeq = 0
+            self?.hasLastUdpMouseSeq = false
+            self?.lastUdpKeySeq = 0
+            self?.hasLastUdpKeySeq = false
+        }
         let hevcCapable = (helloObj["hevcCapable"] as? Bool) ?? false
         activeVideoCodec = hevcCapable ? .hevc : .h264
         audioCodecAACELD = ((helloObj["audioCodec"] as? String) == "aac-eld")
@@ -1137,6 +1191,8 @@ final class HostServer: @unchecked Sendable {
 
     private func startCapturePipeline(for sess: ClientSession, generation: UInt64, reason: String) async {
         setPipelineReady(false)
+        guard shouldContinuePipeline(for: sess, generation: generation) else { return }
+        await capture.stop()
         guard shouldContinuePipeline(for: sess, generation: generation) else { return }
 
         let (selDispID, cw, ch, cScale, cPhysW, cPhysH, userMaxW) = networkQueue.sync {
@@ -1338,13 +1394,31 @@ final class HostServer: @unchecked Sendable {
             capture.requestImmediateFrame()
             encoder.forceKeyframe(reencodeLastFrame: true)
         case "setQuality":
+            var needReconfigReasons: [String] = []
+            if let mw = obj["maxWidth"] as? Int,
+               (mw == 0 || mw == 1280 || mw == 1440 || mw == 1920 || mw == 2560 || mw == 2880 || mw == 3840) {
+                if mw == 0 {
+                    if explicitUserMaxWidth != 0 || config.maxCaptureWidth != 3840 {
+                        explicitUserMaxWidth = 0
+                        config.maxCaptureWidth = 3840
+                        needReconfigReasons.append("maxW:auto")
+                    }
+                } else if mw != explicitUserMaxWidth || mw != capture.pixelWidth {
+                    explicitUserMaxWidth = mw
+                    config.maxCaptureWidth = mw
+                    needReconfigReasons.append("maxW:\(mw)")
+                }
+            }
             if let mbps = obj["bitrateMbps"] as? Int {
                 config.bitrateMbps = mbps
                 encoder.updateBitrate(mbps)
             }
             if let fps = obj["fps"] as? Int, (fps == 30 || fps == 60), fps != config.fps {
                 config.fps = fps
-                reconfigureMedia(reason: "setQuality:fps:\(fps)")
+                needReconfigReasons.append("fps:\(fps)")
+            }
+            if !needReconfigReasons.isEmpty {
+                reconfigureMedia(reason: "setQuality:" + needReconfigReasons.joined(separator: ","))
             }
         case "setAudio":
             if let en = obj["enabled"] as? Bool, en != config.audioEnabled {

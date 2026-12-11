@@ -26,8 +26,8 @@ static NSString *const kLDMetalShaderSource = @
 "}\n"
 "\n"
 "vertex VSOut ld_present_vs(uint vid [[vertex_id]], constant PresentUniforms &u [[buffer(0)]]) {\n"
-"    const float2 pos[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };\n"
-"    const float2 uv[3]  = { float2(0.0, 1.0),  float2(2.0, 1.0),  float2(0.0, -1.0) };\n"
+"    const float2 pos[4] = { float2(-1.0, -1.0), float2(1.0, -1.0), float2(-1.0, 1.0), float2(1.0, 1.0) };\n"
+"    const float2 uv[4]  = { float2(0.0, 1.0),   float2(1.0, 1.0),  float2(0.0, 0.0),  float2(1.0, 0.0) };\n"
 "    VSOut o;\n"
 "    o.pos = float4(pos[vid] * u.scale, 0.0, 1.0);\n"
 "    o.uv = uv[vid];\n"
@@ -63,6 +63,8 @@ typedef struct {
 @interface LDMetalRenderer () {
     os_unfair_lock _lock;
     CVImageBufferRef _pendingBuffer;
+    CVImageBufferRef _lastNV12Buffer;
+    BOOL _canvasNeedsNV12Sync;
     BOOL _renderScheduled;
     atomic_bool _hasRendered;
     atomic_uint_fast64_t _canvasW;
@@ -76,6 +78,7 @@ typedef struct {
 @property (nonatomic, strong, nullable) id<MTLDevice> device;
 @property (nonatomic, strong, nullable) id<MTLCommandQueue> commandQueue;
 @property (nonatomic, strong, nullable) id<MTLRenderPipelineState> nv12Pipeline;
+@property (nonatomic, strong, nullable) id<MTLRenderPipelineState> nv12DirectPipeline;
 @property (nonatomic, strong, nullable) id<MTLRenderPipelineState> presentPipeline;
 @property (nonatomic, strong, nullable) id<MTLTexture> canvasTexture;
 @property (nonatomic, assign) CVMetalTextureCacheRef textureCache;
@@ -160,6 +163,11 @@ typedef struct {
     }
     os_unfair_lock_unlock(&_lock);
 
+    if (_lastNV12Buffer) {
+        CVPixelBufferRelease(_lastNV12Buffer);
+        _lastNV12Buffer = NULL;
+    }
+
     if (_textureCache) {
         CFRelease(_textureCache);
         _textureCache = NULL;
@@ -193,6 +201,16 @@ typedef struct {
         return NO;
     }
 
+    MTLRenderPipelineDescriptor *nvDirectDesc = [[MTLRenderPipelineDescriptor alloc] init];
+    nvDirectDesc.vertexFunction = pVs;
+    nvDirectDesc.fragmentFunction = nvFs;
+    nvDirectDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    id<MTLRenderPipelineState> nvDirectPipe = [dev newRenderPipelineStateWithDescriptor:nvDirectDesc error:&err];
+    if (!nvDirectPipe) {
+        LDLogError(@"Metal NV12 direct pipeline failed: %@", err.localizedDescription);
+        return NO;
+    }
+
     MTLRenderPipelineDescriptor *pDesc = [[MTLRenderPipelineDescriptor alloc] init];
     pDesc.vertexFunction = pVs;
     pDesc.fragmentFunction = pFs;
@@ -212,6 +230,7 @@ typedef struct {
 
     self.commandQueue = cq;
     self.nv12Pipeline = nvPipe;
+    self.nv12DirectPipeline = nvDirectPipe;
     self.presentPipeline = pPipe;
     self.textureCache = cache;
     return YES;
@@ -253,6 +272,11 @@ typedef struct {
     atomic_store(&_hasRendered, false);
     dispatch_async(self.renderQueue, ^{
         self.canvasTexture = nil;
+        if (self->_lastNV12Buffer) {
+            CVPixelBufferRelease(self->_lastNV12Buffer);
+            self->_lastNV12Buffer = NULL;
+        }
+        self->_canvasNeedsNV12Sync = NO;
         self->_textureCacheFailStreak = 0;
         self->_notifiedRenderFailure = NO;
         atomic_store(&self->_canvasW, 0);
@@ -353,30 +377,13 @@ typedef struct {
     return YES;
 }
 
-- (void)encodeAndPresentPixelBuffer:(CVImageBufferRef)pb {
+- (BOOL)wrapNV12PixelBuffer:(CVImageBufferRef)pb
+                    yTexOut:(CVMetalTextureRef *)yOut
+                   uvTexOut:(CVMetalTextureRef *)uvOut {
     size_t w = CVPixelBufferGetWidth(pb);
     size_t h = CVPixelBufferGetHeight(pb);
-    if (![self ensureCanvasTextureWidth:w height:h]) return;
+    if (w == 0 || h == 0 || !self.textureCache) return NO;
 
-    OSType fmt = CVPixelBufferGetPixelFormatType(pb);
-    if (fmt == kCVPixelFormatType_32BGRA) {
-        CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-        void *base = CVPixelBufferGetBaseAddress(pb);
-        size_t bpr = CVPixelBufferGetBytesPerRow(pb);
-        BOOL uploaded = NO;
-        if (base) {
-            uploaded = [self blitBGRAData:base bytesPerRow:bpr x:0 y:0 width:w height:h];
-        }
-        CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-        if (uploaded) {
-            _textureCacheFailStreak = 0;
-            atomic_store(&_hasRendered, true);
-            [self presentCanvasLocked];
-        }
-        return;
-    }
-
-    // Native NV12 (420v) zero-copy Y + UV texture wrapping
     CVMetalTextureCacheFlush(self.textureCache, 0);
     CVMetalTextureRef yTexRef = NULL;
     CVMetalTextureRef uvTexRef = NULL;
@@ -393,17 +400,156 @@ typedef struct {
         if (_textureCacheFailStreak >= 5 && !_notifiedRenderFailure) {
             _notifiedRenderFailure = YES;
             LDLogError(@"CVMetalTextureCache repeatedly failed (%d/%d); triggering CALayer fallback", (int)yRes, (int)uvRes);
-            if (self.onRenderFailure) {
-                self.onRenderFailure();
+            void (^cb)(void) = self.onRenderFailure;
+            if (cb) {
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    cb();
+                });
             }
+        }
+        return NO;
+    }
+    _textureCacheFailStreak = 0;
+    *yOut = yTexRef;
+    *uvOut = uvTexRef;
+    return YES;
+}
+
+- (void)materializeLastNV12ToCanvasLocked {
+    if (!_canvasNeedsNV12Sync || !_lastNV12Buffer || !self.canvasTexture) return;
+    CVMetalTextureRef yTexRef = NULL;
+    CVMetalTextureRef uvTexRef = NULL;
+    if (![self wrapNV12PixelBuffer:_lastNV12Buffer yTexOut:&yTexRef uvTexOut:&uvTexRef]) {
+        return;
+    }
+
+    id<MTLTexture> yTex = CVMetalTextureGetTexture(yTexRef);
+    id<MTLTexture> uvTex = CVMetalTextureGetTexture(uvTexRef);
+    id<MTLCommandBuffer> cmd = [self.commandQueue commandBuffer];
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = self.canvasTexture;
+    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
+    [enc setRenderPipelineState:self.nv12Pipeline];
+    [enc setFragmentTexture:yTex atIndex:0];
+    [enc setFragmentTexture:uvTex atIndex:1];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+
+    CVImageBufferRef pbRetained = _lastNV12Buffer;
+    CVPixelBufferRetain(pbRetained);
+    [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        (void)cb;
+        CFRelease(yTexRef);
+        CFRelease(uvTexRef);
+        CVPixelBufferRelease(pbRetained);
+    }];
+    [cmd commit];
+    _canvasNeedsNV12Sync = NO;
+}
+
+- (void)encodeAndPresentPixelBuffer:(CVImageBufferRef)pb {
+    size_t w = CVPixelBufferGetWidth(pb);
+    size_t h = CVPixelBufferGetHeight(pb);
+    if (![self ensureCanvasTextureWidth:w height:h]) return;
+
+    OSType fmt = CVPixelBufferGetPixelFormatType(pb);
+    if (fmt == kCVPixelFormatType_32BGRA) {
+        if (_lastNV12Buffer) {
+            CVPixelBufferRelease(_lastNV12Buffer);
+            _lastNV12Buffer = NULL;
+        }
+        _canvasNeedsNV12Sync = NO;
+        CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+        void *base = CVPixelBufferGetBaseAddress(pb);
+        size_t bpr = CVPixelBufferGetBytesPerRow(pb);
+        BOOL uploaded = NO;
+        if (base) {
+            uploaded = [self blitBGRAData:base bytesPerRow:bpr x:0 y:0 width:w height:h];
+        }
+        CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+        if (uploaded) {
+            _textureCacheFailStreak = 0;
+            atomic_store(&_hasRendered, true);
+            [self presentCanvasLocked];
         }
         return;
     }
-    _textureCacheFailStreak = 0;
+
+    if (_lastNV12Buffer != pb) {
+        if (_lastNV12Buffer) {
+            CVPixelBufferRelease(_lastNV12Buffer);
+        }
+        CVPixelBufferRetain(pb);
+        _lastNV12Buffer = pb;
+    }
+    _canvasNeedsNV12Sync = YES;
+
+    if (self.windowOccluded) {
+        return;
+    }
+
+    CVMetalTextureRef yTexRef = NULL;
+    CVMetalTextureRef uvTexRef = NULL;
+    if (![self wrapNV12PixelBuffer:pb yTexOut:&yTexRef uvTexOut:&uvTexRef]) {
+        return;
+    }
 
     id<MTLTexture> yTex = CVMetalTextureGetTexture(yTexRef);
     id<MTLTexture> uvTex = CVMetalTextureGetTexture(uvTexRef);
 
+    id<CAMetalDrawable> drawable = [self.metalLayer nextDrawable];
+    if (drawable && self.nv12DirectPipeline) {
+        os_unfair_lock_lock(&_lock);
+        CGSize dPx = _drawablePx;
+        os_unfair_lock_unlock(&_lock);
+
+        float dw = MAX(1.0f, (float)(drawable.texture.width > 0 ? drawable.texture.width : dPx.width));
+        float dh = MAX(1.0f, (float)(drawable.texture.height > 0 ? drawable.texture.height : dPx.height));
+        LDPresentUniforms u = { 1.0f, 1.0f };
+        if (!self.fillScreen && w > 0 && h > 0) {
+            float viewAspect = dw / dh;
+            float texAspect = (float)w / (float)h;
+            if (viewAspect > texAspect) {
+                u.scaleX = texAspect / viewAspect;
+                u.scaleY = 1.0f;
+            } else {
+                u.scaleX = 1.0f;
+                u.scaleY = viewAspect / texAspect;
+            }
+        }
+
+        id<MTLCommandBuffer> cmd = [self.commandQueue commandBuffer];
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = drawable.texture;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+        id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
+        [enc setRenderPipelineState:self.nv12DirectPipeline];
+        [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
+        [enc setFragmentTexture:yTex atIndex:0];
+        [enc setFragmentTexture:uvTex atIndex:1];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [enc endEncoding];
+
+        CVPixelBufferRetain(pb);
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+            (void)cb;
+            CFRelease(yTexRef);
+            CFRelease(uvTexRef);
+            CVPixelBufferRelease(pb);
+        }];
+        [cmd presentDrawable:drawable];
+        [cmd commit];
+        atomic_store(&_hasRendered, true);
+        return;
+    }
+
+    // Offscreen / headless canvas fallback
     id<MTLCommandBuffer> cmd = [self.commandQueue commandBuffer];
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = self.canvasTexture;
@@ -425,14 +571,14 @@ typedef struct {
         CVPixelBufferRelease(pb);
     }];
     [cmd commit];
+    _canvasNeedsNV12Sync = NO;
     atomic_store(&_hasRendered, true);
-
-    [self presentCanvasLocked];
 }
 
 - (void)applyDirtyTileBGRA:(NSData *)bgraData x:(uint16_t)x y:(uint16_t)y width:(uint16_t)width height:(uint16_t)height {
     if (!self.isAvailable || width == 0 || height == 0 || bgraData.length < (size_t)width * height * 4) return;
     dispatch_async(self.renderQueue, ^{
+        [self materializeLastNV12ToCanvasLocked];
         if ([self blitBGRAData:bgraData.bytes bytesPerRow:(NSUInteger)width * 4 x:x y:y width:width height:height]) {
             atomic_store(&self->_hasRendered, true);
             [self presentCanvasLocked];
@@ -441,7 +587,8 @@ typedef struct {
 }
 
 - (void)presentCanvasLocked {
-    if (!self.canvasTexture) return;
+    if (!self.canvasTexture || self.windowOccluded) return;
+    [self materializeLastNV12ToCanvasLocked];
     id<CAMetalDrawable> drawable = [self.metalLayer nextDrawable];
     if (!drawable) return;
 
@@ -478,7 +625,7 @@ typedef struct {
     [enc setRenderPipelineState:self.presentPipeline];
     [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
     [enc setFragmentTexture:self.canvasTexture atIndex:0];
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
     [enc endEncoding];
 
     [cmd presentDrawable:drawable];

@@ -72,6 +72,14 @@ static CGEventRef GrabEventCallback(CGEventTapProxy proxy, CGEventType type, CGE
         }
         k.keyCode = keyCode;
         k.modifiers = (uint64_t)flags;
+        if (type == kCGEventFlagsChanged && grabber.onFlagsSynced) {
+            uint32_t syncedMods = (uint32_t)flags;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (grabber.onFlagsSynced) {
+                    grabber.onFlagsSynced(syncedMods);
+                }
+            });
+        }
         grabber.onKeyPayload(k);
         return NULL; // Swallowed locally so Cmd+Tab / Cmd+Space go only to remote Mac mini
     }

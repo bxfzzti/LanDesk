@@ -50,6 +50,7 @@ static OSStatus LDAACDecoderInputProc(AudioConverterRef conv,
 @property (nonatomic, assign) CFTimeInterval lastAudioAt;
 @property (nonatomic, strong, nullable) dispatch_source_t idleTimer;
 @property (nonatomic, assign) atomic_int queuedBuffers;
+@property (nonatomic, assign) atomic_uint engineGen;
 @end
 
 @implementation LDAudioPlayer
@@ -60,6 +61,7 @@ static OSStatus LDAACDecoderInputProc(AudioConverterRef conv,
         _audioQueue = dispatch_queue_create("com.landesk.client.audio", DISPATCH_QUEUE_SERIAL);
         _format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:48000.0 channels:2];
         atomic_init(&_queuedBuffers, 0);
+        atomic_init(&_engineGen, 1);
         [[NSNotificationCenter defaultCenter] addObserver:self
                                                  selector:@selector(handleConfigChange:)
                                                      name:AVAudioEngineConfigurationChangeNotification
@@ -103,7 +105,7 @@ static OSStatus LDAACDecoderInputProc(AudioConverterRef conv,
     dispatch_source_set_event_handler(t, ^{
         __strong typeof(weakSelf) self = weakSelf;
         if (!self) return;
-        if (self.engine && self.engine.isRunning && (CACurrentMediaTime() - self.lastAudioAt) >= 3.0) {
+        if (self.engine && self.engine.isRunning && (CACurrentMediaTime() - self.lastAudioAt) >= 30.0) {
             [self stopEngineLocked];
         }
     });
@@ -149,6 +151,7 @@ static OSStatus LDAACDecoderInputProc(AudioConverterRef conv,
 
 - (void)stopEngineLocked {
     self.needsRestart = NO;
+    atomic_fetch_add(&_engineGen, 1);
     @try {
         [self.playerNode stop];
         [self.engine stop];
@@ -162,7 +165,7 @@ static OSStatus LDAACDecoderInputProc(AudioConverterRef conv,
 
 - (void)enqueueInt16StereoPCM:(NSData *)pcmData {
     if (self.muted || pcmData.length < 4) return;
-    if (atomic_load(&_queuedBuffers) >= 4) {
+    if (atomic_load(&_queuedBuffers) >= 8) {
         // Drop packet rather than letting audio drift behind video
         return;
     }
@@ -174,7 +177,7 @@ static OSStatus LDAACDecoderInputProc(AudioConverterRef conv,
             [self startEngineLocked];
             if (!self.engine || !self.engine.isRunning || !self.playerNode) return;
         }
-        if (atomic_load(&_queuedBuffers) >= 4) return;
+        if (atomic_load(&_queuedBuffers) >= 8) return;
 
         AVAudioFrameCount frames = (AVAudioFrameCount)(pcmData.length / 4);
         AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:self.format frameCapacity:frames];
@@ -190,17 +193,20 @@ static OSStatus LDAACDecoderInputProc(AudioConverterRef conv,
             right[i] = (float)src[i * 2 + 1] * inv;
         }
 
+        uint32_t gen = atomic_load(&self->_engineGen);
         atomic_fetch_add(&self->_queuedBuffers, 1);
         __weak typeof(self) weakSelf = self;
         @try {
             [self.playerNode scheduleBuffer:buf completionHandler:^{
                 __strong typeof(weakSelf) self = weakSelf;
-                if (self) {
+                if (self && atomic_load(&self->_engineGen) == gen) {
                     atomic_fetch_sub(&self->_queuedBuffers, 1);
                 }
             }];
         } @catch (NSException *ex) {
-            atomic_fetch_sub(&self->_queuedBuffers, 1);
+            if (atomic_load(&self->_engineGen) == gen) {
+                atomic_fetch_sub(&self->_queuedBuffers, 1);
+            }
             self.needsRestart = YES;
         }
     });
@@ -209,6 +215,9 @@ static OSStatus LDAACDecoderInputProc(AudioConverterRef conv,
 - (void)configureAACELDWithMagicCookie:(NSData *)cookie {
     NSData *cookieCopy = [cookie copy];
     dispatch_async(self.audioQueue, ^{
+        if (self->_aacDecoder != NULL && cookieCopy && [self.aacCookie isEqualToData:cookieCopy]) {
+            return;
+        }
         self.aacCookie = cookieCopy;
         self.hasLastAacSeq = NO;
         [self rebuildAACDecoderLocked];
@@ -274,7 +283,7 @@ static OSStatus LDAACDecoderInputProc(AudioConverterRef conv,
 
 - (void)enqueueAACELDFrame:(NSData *)aacData sequence:(uint16_t)seq {
     if (self.muted || aacData.length == 0) return;
-    if (atomic_load(&_queuedBuffers) >= 4) {
+    if (atomic_load(&_queuedBuffers) >= 8) {
         return;
     }
     dispatch_async(self.audioQueue, ^{
@@ -296,19 +305,22 @@ static OSStatus LDAACDecoderInputProc(AudioConverterRef conv,
             [self startEngineLocked];
             if (!self.engine || !self.engine.isRunning || !self.playerNode) return;
         }
-        if (atomic_load(&_queuedBuffers) >= 4) return;
+        if (atomic_load(&_queuedBuffers) >= 8) return;
 
+        uint32_t gen = atomic_load(&self->_engineGen);
         atomic_fetch_add(&self->_queuedBuffers, 1);
         __weak typeof(self) weakSelf = self;
         @try {
             [self.playerNode scheduleBuffer:buf completionHandler:^{
                 __strong typeof(weakSelf) self = weakSelf;
-                if (self) {
+                if (self && atomic_load(&self->_engineGen) == gen) {
                     atomic_fetch_sub(&self->_queuedBuffers, 1);
                 }
             }];
         } @catch (NSException *ex) {
-            atomic_fetch_sub(&self->_queuedBuffers, 1);
+            if (atomic_load(&self->_engineGen) == gen) {
+                atomic_fetch_sub(&self->_queuedBuffers, 1);
+            }
             self.needsRestart = YES;
         }
     });

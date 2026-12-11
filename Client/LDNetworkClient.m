@@ -63,8 +63,8 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 @property (nonatomic, assign) atomic_bool usingUDPAtomic;
 @property (nonatomic, assign) atomic_uint udpGeneration;
 @property (nonatomic, assign) atomic_uint_fast64_t dirtyTilesAtomic;
-@property (nonatomic, assign) NSTimeInterval lastDropKeyframeReqAt;
-@property (nonatomic, assign) NSTimeInterval lastUdpKeyframeReqAt;
+@property (nonatomic, assign) atomic_int_fast64_t lastUdpInboundMs;
+@property (nonatomic, assign) CFTimeInterval lastUnifiedKeyframeReqAt;
 @property (nonatomic, assign) uint32_t udpSessionId;
 @property (nonatomic, assign) uint32_t expectedUdpSessionId;
 @property (nonatomic, assign) uint16_t expectedUdpPort;
@@ -72,13 +72,16 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 @property (nonatomic, strong) LDUDPAssembler *udpAssembler;
 @property (nonatomic, strong) LDUDPAssembler *dirtyTileAssembler;
 @property (nonatomic, assign) int udpProbeAttempts;
+@property (nonatomic, assign) BOOL udpProbeExhausted;
 @property (nonatomic, assign) uint32_t udpProbeSeq;
 @property (nonatomic, assign) uint32_t udpMouseSeq;
 @property (nonatomic, assign) uint32_t udpKeySeq;
 @property (nonatomic, assign) BOOL hasLastUdpMouse;
 @property (nonatomic, assign) BOOL hasLastUdpKey;
 @property (nonatomic, assign) CFTimeInterval lastTcpInboundAt;
+@property (nonatomic, assign) CFTimeInterval lastPingSentAt;
 @property (nonatomic, assign) CFTimeInterval lastUdpInboundAt;
+@property (nonatomic, assign) CFTimeInterval lastUdpProbeSentAt;
 @property (nonatomic, assign) int udpRecvErrorStreak;
 @end
 
@@ -116,8 +119,28 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
     self.decodeEpoch += 1;
     self.activeDecodeFrames = 0;
     self.waitingForKeyframe = NO;
-    self.lastDropKeyframeReqAt = 0;
+    self.lastUnifiedKeyframeReqAt = 0;
     [self.videoGateLock unlock];
+}
+
+- (void)dispatchOnVideoQueue:(dispatch_block_t)block {
+    if (block) {
+        dispatch_async(self.videoQueue, block);
+    }
+}
+
+- (void)requestKeyframeThrottled {
+    BOOL shouldSend = NO;
+    CFTimeInterval now = CACurrentMediaTime();
+    [self.videoGateLock lock];
+    if ((now - self.lastUnifiedKeyframeReqAt) >= 0.35) {
+        self.lastUnifiedKeyframeReqAt = now;
+        shouldSend = YES;
+    }
+    [self.videoGateLock unlock];
+    if (shouldSend) {
+        [self sendControlJSON:@{@"cmd": @"requestKeyframe"}];
+    }
 }
 
 - (instancetype)init {
@@ -151,6 +174,7 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
         atomic_init(&_usingUDPAtomic, false);
         atomic_init(&_udpGeneration, 0);
         atomic_init(&_dirtyTilesAtomic, 0);
+        atomic_init(&_lastUdpInboundMs, 0);
     }
     return self;
 }
@@ -356,6 +380,9 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
     [self stopUDPTransportNotify:NO];
     self.expectedUdpSessionId = 0;
     self.expectedUdpPort = 0;
+    self.lastTcpInboundAt = 0;
+    self.lastPingSentAt = 0;
+    atomic_store(&_lastUdpInboundMs, 0);
     self.fileToken = nil;
     self.connection = conn;
     [self.recvBuffer setLength:0];
@@ -433,6 +460,9 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
     [self stopUDPTransportNotify:NO];
     self.expectedUdpSessionId = 0;
     self.expectedUdpPort = 0;
+    self.lastTcpInboundAt = 0;
+    self.lastPingSentAt = 0;
+    atomic_store(&_lastUdpInboundMs, 0);
     self.fileToken = nil;
     BOOL wasActive = self.isConnected || self.isAuthenticated;
     self.isConnected = NO;
@@ -531,7 +561,12 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 - (void)sendMouse:(const LDMousePayload *)mouse {
     if (!mouse) return;
     LDMousePayload copy = *mouse;
-    if (self.usingUDPTransport) {
+    BOOL isHighFreq = (copy.subtype == LDMouseMove ||
+                       copy.subtype == LDMouseLeftDrag ||
+                       copy.subtype == LDMouseRightDrag ||
+                       copy.subtype == LDMouseOtherDrag ||
+                       copy.subtype == LDMouseScroll);
+    if (isHighFreq && self.usingUDPTransport) {
         dispatch_async(self.udpQueue, ^{
             if (self.udpFd >= 0 && self->_udpCryptoCtx.initialized && self.udpSessionId != 0 && self.usingUDPTransport) {
                 uint32_t nextSeq = self.udpMouseSeq + 1;
@@ -593,55 +628,6 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 - (void)sendKey:(const LDKeyPayload *)key {
     if (!key) return;
     LDKeyPayload copy = *key;
-    if (self.usingUDPTransport) {
-        dispatch_async(self.udpQueue, ^{
-            if (self.udpFd >= 0 && self->_udpCryptoCtx.initialized && self.udpSessionId != 0 && self.usingUDPTransport) {
-                uint32_t nextSeq = self.udpKeySeq + 1;
-                if (nextSeq == 0) nextSeq = 1;
-                uint8_t plain[5 + 2 * LD_KEY_PAYLOAD_SIZE];
-                ld_put_u32(plain, nextSeq);
-                uint8_t count = self.hasLastUdpKey ? 2 : 1;
-                plain[4] = count;
-                if (count == 2) {
-                    ld_write_key(plain + 5, &self->_lastUdpKey);
-                    ld_write_key(plain + 5 + LD_KEY_PAYLOAD_SIZE, &copy);
-                } else {
-                    ld_write_key(plain + 5, &copy);
-                }
-
-                LDUdpHeader hdr;
-                memset(&hdr, 0, sizeof(hdr));
-                hdr.type = LDUdpInputKey;
-                hdr.sessionId = self.udpSessionId;
-                hdr.frameId = nextSeq;
-                hdr.shardCount = 1;
-                hdr.payloadLen = (uint16_t)(5 + count * LD_KEY_PAYLOAD_SIZE);
-                hdr.origLen = hdr.payloadLen;
-
-                uint8_t pkt[LD_UDP_MAX_PACKET];
-                size_t pktLen = 0;
-                if (ld_udp_seal_packet_ctx(&self->_udpCryptoCtx, &hdr, plain, pkt, sizeof(pkt), &pktLen)) {
-                    ssize_t sent = send(self.udpFd, pkt, pktLen, 0);
-                    if (sent == (ssize_t)pktLen) {
-                        self.udpKeySeq = nextSeq;
-                        self->_lastUdpKey = copy;
-                        self.hasLastUdpKey = YES;
-                        return;
-                    }
-                }
-            }
-            uint8_t buf[LD_KEY_PAYLOAD_SIZE];
-            ld_write_key(buf, &copy);
-            NSData *d = [NSData dataWithBytes:buf length:sizeof(buf)];
-            dispatch_async(self.netQueue, ^{
-                if (self.isAuthenticated) {
-                    [self sendPacketType:LDMsgKeyEvent flags:0 payload:d tsMs:0];
-                }
-            });
-        });
-        return;
-    }
-
     uint8_t buf[LD_KEY_PAYLOAD_SIZE];
     ld_write_key(buf, &copy);
     NSData *d = [NSData dataWithBytes:buf length:sizeof(buf)];
@@ -683,16 +669,28 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
     dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.netQueue);
     dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 0), 1 * NSEC_PER_SEC, 100 * NSEC_PER_MSEC);
     __weak typeof(self) weakSelf = self;
+    self.lastPingSentAt = 0;
     dispatch_source_set_event_handler(t, ^{
         __strong typeof(weakSelf) self = weakSelf;
         if (!self || !self.isAuthenticated) return;
         CFTimeInterval nowMedia = CACurrentMediaTime();
-        if (self.lastTcpInboundAt > 0 && (nowMedia - self.lastTcpInboundAt) >= 8.0) {
-            double silence = nowMedia - self.lastTcpInboundAt;
-            LDLogError(@"TCP heartbeat timeout (%.1fs without response)", silence);
-            [self disconnectLockedWithReason:@"网络连接超时（8秒无响应）" notify:YES];
-            return;
+        if (self.lastPingSentAt > 0 && (nowMedia - self.lastPingSentAt) >= 4.0) {
+            // Timer was coalesced/stalled by App Nap or system sleep: grant a fresh ping grace window
+            if (self.lastTcpInboundAt > 0) {
+                self.lastTcpInboundAt = MAX(self.lastTcpInboundAt, nowMedia - 8.0);
+            }
+        } else {
+            double lastUdpSec = (double)atomic_load(&self->_lastUdpInboundMs) / 1000.0;
+            CFTimeInterval latestInbound = MAX(self.lastTcpInboundAt, lastUdpSec);
+            if ((latestInbound > 0 && (nowMedia - latestInbound) >= 12.0) ||
+                (self.lastTcpInboundAt > 0 && (nowMedia - self.lastTcpInboundAt) >= 18.0)) {
+                double silence = nowMedia - latestInbound;
+                LDLogError(@"Session heartbeat timeout (%.1fs without TCP/UDP inbound)", silence);
+                [self disconnectLockedWithReason:@"网络连接超时（无响应）" notify:YES];
+                return;
+            }
         }
+        self.lastPingSentAt = nowMedia;
         uint64_t nowNs = (mach_absolute_time() * self.timebaseInfo.numer) / self.timebaseInfo.denom;
         uint8_t buf[8];
         ld_put_u64(buf, nowNs);
@@ -849,6 +847,11 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
             if (self.onVideoFrame) {
                 BOOL isKey = (hdr->flags & 1) != 0;
                 uint32_t ts = hdr->timestampMs;
+                if (isKey) {
+                    dispatch_async(self.udpQueue, ^{
+                        [self.udpAssembler noteExternalKeyframeDelivered];
+                    });
+                }
                 [self enqueueVideoFramePayload:payload isKeyframe:isKey timestampMs:ts];
             }
             break;
@@ -919,7 +922,15 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
                     LDLogInfo(@"Control event=%@", ev ?: obj[@"cmd"] ?: @"unknown");
                     if ([ev isEqualToString:@"transportMode"]) {
                         BOOL nowUDP = [obj[@"mode"] isEqualToString:@"udp"];
-                        [self updateUsingUDP:nowUDP notify:YES];
+                        if (nowUDP) {
+                            dispatch_async(self.udpQueue, ^{
+                                if (self.udpFd >= 0 && self.udpSessionId != 0) {
+                                    [self updateUsingUDP:YES notify:YES];
+                                }
+                            });
+                        } else {
+                            [self updateUsingUDP:NO notify:YES];
+                        }
                     }
                     if (self.onControlJSON) {
                         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1278,6 +1289,11 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
         }
         if (aborted) {
             if (dedicatedConn) nw_connection_cancel(dedicatedConn);
+            if (completionBlock) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completionBlock(NO, @"传输已中断");
+                });
+            }
             return;
         }
 
@@ -1340,7 +1356,7 @@ static void ld_set_socket_buf_best_effort(int fd, int optname, const int *sizes,
 
 - (void)enqueueVideoFramePayload:(NSData *)payload isKeyframe:(BOOL)isKey timestampMs:(uint32_t)ts {
     if (!self.onVideoFrame) return;
-    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    CFTimeInterval now = CACurrentMediaTime();
     uint32_t myEpoch = 0;
     BOOL shouldSendReq = NO;
 
@@ -1350,11 +1366,11 @@ static void ld_set_socket_buf_best_effort(int fd, int optname, const int *sizes,
         self.decodeEpoch += 1;
         myEpoch = self.decodeEpoch;
         self.activeDecodeFrames = 1;
-        self.lastDropKeyframeReqAt = 0;
+        self.lastUnifiedKeyframeReqAt = 0;
     } else {
         if (self.waitingForKeyframe) {
-            if (now - self.lastDropKeyframeReqAt >= 0.6) {
-                self.lastDropKeyframeReqAt = now;
+            if (now - self.lastUnifiedKeyframeReqAt >= 0.35) {
+                self.lastUnifiedKeyframeReqAt = now;
                 shouldSendReq = YES;
             }
             [self.videoGateLock unlock];
@@ -1368,9 +1384,14 @@ static void ld_set_socket_buf_best_effort(int fd, int optname, const int *sizes,
             self.waitingForKeyframe = YES;
             self.decodeEpoch += 1;
             self.activeDecodeFrames = 0;
-            self.lastDropKeyframeReqAt = now;
+            if (now - self.lastUnifiedKeyframeReqAt >= 0.35) {
+                self.lastUnifiedKeyframeReqAt = now;
+                shouldSendReq = YES;
+            }
             [self.videoGateLock unlock];
-            [self sendControlJSON:@{@"cmd": @"requestKeyframe"}];
+            if (shouldSendReq) {
+                [self sendControlJSON:@{@"cmd": @"requestKeyframe"}];
+            }
             return;
         }
         self.activeDecodeFrames += 1;
@@ -1427,9 +1448,12 @@ static void ld_set_socket_buf_best_effort(int fd, int optname, const int *sizes,
         self.udpSessionId = 0;
         self.udpKey = nil;
         self.udpProbeAttempts = 0;
+        self.udpProbeExhausted = NO;
         self.hasLastUdpMouse = NO;
         self.hasLastUdpKey = NO;
         self.lastUdpInboundAt = 0;
+        self.lastUdpProbeSentAt = 0;
+        atomic_store(&self->_lastUdpInboundMs, 0);
         self.udpRecvErrorStreak = 0;
         [self.udpAssembler reset];
         [self.dirtyTileAssembler reset];
@@ -1500,12 +1524,15 @@ static void ld_set_socket_buf_best_effort(int fd, int optname, const int *sizes,
         self.udpSessionId = sessionId;
         self.udpKey = key;
         self.udpProbeAttempts = 0;
+        self.udpProbeExhausted = NO;
         self.udpProbeSeq = 0;
         self.udpMouseSeq = 0;
         self.udpKeySeq = 0;
         self.hasLastUdpMouse = NO;
         self.hasLastUdpKey = NO;
         self.lastUdpInboundAt = 0;
+        self.lastUdpProbeSentAt = 0;
+        atomic_store(&self->_lastUdpInboundMs, 0);
         self.udpRecvErrorStreak = 0;
         [self.udpAssembler reset];
         [self.dirtyTileAssembler reset];
@@ -1538,31 +1565,43 @@ static void ld_set_socket_buf_best_effort(int fd, int optname, const int *sizes,
         __strong typeof(weakSelf) self = weakSelf;
         if (!self || atomic_load(&self->_udpGeneration) != gen || self.udpFd < 0) return;
 
+        CFTimeInterval now = CACurrentMediaTime();
         if (!self.usingUDPTransport) {
-            if (self.udpProbeAttempts >= 5) {
-                LDLogInfo(@"UDP probe timed out after 5 attempts; staying on TCP");
-                dispatch_source_cancel(t);
-                self.udpProbeTimer = nil;
-                return;
-            }
-            self.udpProbeAttempts += 1;
-        } else {
-            // Once active, check keepalive timeout and send probe every 3s (15 * 200ms)
-            self.udpProbeAttempts += 1;
-            if (self.udpProbeAttempts % 15 != 0) {
-                return;
-            }
-            if (self.lastUdpInboundAt > 0) {
-                CFTimeInterval udpSilence = CACurrentMediaTime() - self.lastUdpInboundAt;
-                if (udpSilence > 10.0) {
-                    LDLogError(@"UDP keepalive timeout (%.1fs); falling back to TCP", udpSilence);
-                    [self stopUDPTransportNotify:YES];
-                    if (self.isAuthenticated) {
-                        [self sendControlJSON:@{@"cmd": @"setVideoTransport", @"mode": @"tcp"}];
-                    }
+            if (self.udpProbeExhausted) {
+                if (self.lastUdpProbeSentAt == 0 || (now - self.lastUdpProbeSentAt) < 20.0) {
                     return;
                 }
+                self.udpProbeExhausted = NO;
+                self.udpProbeAttempts = 0;
             }
+            if (self.udpProbeAttempts >= 5) {
+                LDLogInfo(@"UDP probe timed out after 5 attempts; staying on TCP (re-probing periodically)");
+                self.udpProbeExhausted = YES;
+                self.lastUdpProbeSentAt = now;
+                return;
+            }
+            if (self.lastUdpProbeSentAt > 0 && (now - self.lastUdpProbeSentAt) < 0.16) {
+                return;
+            }
+            self.udpProbeAttempts += 1;
+            self.lastUdpProbeSentAt = now;
+        } else {
+            if (self.lastUdpInboundAt > 0 &&
+                (now - self.lastUdpInboundAt) > 12.0 &&
+                self.lastUdpProbeSentAt > 0 &&
+                (now - self.lastUdpProbeSentAt) < 8.0) {
+                double udpSilence = now - self.lastUdpInboundAt;
+                LDLogError(@"UDP keepalive timeout (%.1fs); falling back to TCP", udpSilence);
+                [self stopUDPTransportNotify:YES];
+                if (self.isAuthenticated) {
+                    [self sendControlJSON:@{@"cmd": @"setVideoTransport", @"mode": @"tcp"}];
+                }
+                return;
+            }
+            if (self.lastUdpProbeSentAt > 0 && (now - self.lastUdpProbeSentAt) < 2.5) {
+                return;
+            }
+            self.lastUdpProbeSentAt = now;
         }
         [self sendUDPProbeLocked];
     });
@@ -1625,7 +1664,9 @@ static void ld_set_socket_buf_best_effort(int fd, int optname, const int *sizes,
             hdr.sessionId != self.udpSessionId) {
             continue;
         }
-        self.lastUdpInboundAt = CACurrentMediaTime();
+        CFTimeInterval nowUdp = CACurrentMediaTime();
+        self.lastUdpInboundAt = nowUdp;
+        atomic_store(&self->_lastUdpInboundMs, (int64_t)(nowUdp * 1000.0));
         self.udpRecvErrorStreak = 0;
 
         switch ((LDUdpPacketType)hdr.type) {
@@ -1658,14 +1699,16 @@ static void ld_set_socket_buf_best_effort(int fd, int optname, const int *sizes,
                                                   outTimestampMs:&tsMs
                                                  outNeedKeyframe:&needKey];
                 if (needKey) {
-                    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
-                    if (now - self.lastUdpKeyframeReqAt > 0.30) {
-                        self.lastUdpKeyframeReqAt = now;
-                        [self sendControlJSON:@{@"cmd": @"requestKeyframe"}];
-                    }
+                    [self requestKeyframeThrottled];
                 }
                 if (frame) {
                     [self enqueueVideoFramePayload:frame isKeyframe:isKey timestampMs:tsMs];
+                    BOOL nextKey = NO;
+                    uint32_t nextTs = 0;
+                    NSData *nextFrame = nil;
+                    while ((nextFrame = [self.udpAssembler popNextReadyFrameOutIsKeyframe:&nextKey outTimestampMs:&nextTs]) != nil) {
+                        [self enqueueVideoFramePayload:nextFrame isKeyframe:nextKey timestampMs:nextTs];
+                    }
                 }
                 break;
             }

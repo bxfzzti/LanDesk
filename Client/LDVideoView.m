@@ -16,6 +16,9 @@
 @property (nonatomic, assign) BOOL useMetal;
 @property (nonatomic, strong) NSTextField *dropOverlay;
 @property (nonatomic, strong) NSTrackingArea *trackingArea;
+@property (nonatomic, weak, nullable) NSWindow *observedWindow;
+@property (nonatomic, strong) NSLock *sessionLifecycleLock;
+@property (nonatomic, strong) NSMutableSet<NSNumber *> *releasedCmdKeyCodes;
 
 @property (nonatomic, assign) CMVideoFormatDescriptionRef formatDesc;
 @property (nonatomic, assign) VTDecompressionSessionRef decodeSession;
@@ -42,6 +45,7 @@
 @property (nonatomic, assign) BOOL remoteCursorVisible;
 
 - (void)presentDecodedImageBuffer:(CVImageBufferRef)imageBuffer;
+- (void)handleAsyncDecodeError:(OSStatus)status;
 @end
 
 static void LDBlockBufferFreeData(void *refCon, void *doomedMemoryBlock, size_t sizeInBytes) {
@@ -65,9 +69,12 @@ static void LDDecodeOutputCallback(
     (void)infoFlags;
     (void)presentationTimeStamp;
     (void)presentationDuration;
-    if (status != noErr || !imageBuffer) return;
     LDVideoView *view = (__bridge LDVideoView *)decompressionOutputRefCon;
     if (!view) return;
+    if (status != noErr || !imageBuffer) {
+        [view handleAsyncDecodeError:status];
+        return;
+    }
     [view presentDecodedImageBuffer:imageBuffer];
 }
 
@@ -89,6 +96,8 @@ static void LDDecodeOutputCallback(
         _remoteCursorVisible = YES;
         _cursorCache = [NSMutableDictionary dictionary];
         _cursorCacheOrder = [NSMutableArray array];
+        _sessionLifecycleLock = [[NSLock alloc] init];
+        _releasedCmdKeyCodes = [NSMutableSet set];
 
         self.focusRingType = NSFocusRingTypeNone;
         self.allowedTouchTypes = NSTouchTypeMaskIndirect;
@@ -148,18 +157,21 @@ static void LDDecodeOutputCallback(
 - (void)dealloc {
     [self forceUnhideCursor];
     [_statsTimer invalidate];
+    if (_observedWindow) {
+        [NSNotificationCenter.defaultCenter removeObserver:self name:NSWindowDidChangeOcclusionStateNotification object:_observedWindow];
+        [NSNotificationCenter.defaultCenter removeObserver:self name:NSWindowDidMiniaturizeNotification object:_observedWindow];
+        [NSNotificationCenter.defaultCenter removeObserver:self name:NSWindowDidDeminiaturizeNotification object:_observedWindow];
+        _observedWindow = nil;
+    }
+    VTDecompressionSessionRef oldSess = _decodeSession;
+    _decodeSession = NULL;
+    [self disposeDecodeSession:oldSess];
     @synchronized(self) {
         if (_pendingPixelBuffer) {
             CVPixelBufferRelease(_pendingPixelBuffer);
             _pendingPixelBuffer = NULL;
         }
         _presentScheduled = NO;
-        if (_decodeSession) {
-            VTDecompressionSessionWaitForAsynchronousFrames(_decodeSession);
-            VTDecompressionSessionInvalidate(_decodeSession);
-            CFRelease(_decodeSession);
-            _decodeSession = NULL;
-        }
         if (_formatDesc) {
             CFRelease(_formatDesc);
             _formatDesc = NULL;
@@ -320,6 +332,28 @@ static void LDDecodeOutputCallback(
 
 - (void)resetModifierState {
     self.lastSentModifiers = 0;
+    [self.releasedCmdKeyCodes removeAllObjects];
+}
+
+- (void)syncModifiersFromGrabber:(uint64_t)mods {
+    self.lastSentModifiers = mods;
+}
+
+- (void)clearDisplay {
+    @synchronized(self) {
+        if (self.pendingPixelBuffer) {
+            CVPixelBufferRelease(self.pendingPixelBuffer);
+            self.pendingPixelBuffer = NULL;
+        }
+        self.presentScheduled = NO;
+    }
+    [self.metalRenderer clearFrame];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        self.videoLayer.contents = nil;
+        [CATransaction commit];
+    });
 }
 
 - (BOOL)resignFirstResponder {
@@ -331,8 +365,32 @@ static void LDDecodeOutputCallback(
     return [super resignFirstResponder];
 }
 
+- (void)updateOcclusionState {
+    NSWindow *w = self.window;
+    BOOL occluded = (w != nil) && (((w.occlusionState & NSWindowOcclusionStateVisible) == 0) || w.isMiniaturized);
+    self.metalRenderer.windowOccluded = occluded;
+}
+
+- (void)handleWindowOcclusionChanged:(NSNotification *)note {
+    (void)note;
+    [self updateOcclusionState];
+}
+
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
+    if (self.observedWindow && self.observedWindow != self.window) {
+        [NSNotificationCenter.defaultCenter removeObserver:self name:NSWindowDidChangeOcclusionStateNotification object:self.observedWindow];
+        [NSNotificationCenter.defaultCenter removeObserver:self name:NSWindowDidMiniaturizeNotification object:self.observedWindow];
+        [NSNotificationCenter.defaultCenter removeObserver:self name:NSWindowDidDeminiaturizeNotification object:self.observedWindow];
+        self.observedWindow = nil;
+    }
+    if (self.window && self.observedWindow != self.window) {
+        self.observedWindow = self.window;
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(handleWindowOcclusionChanged:) name:NSWindowDidChangeOcclusionStateNotification object:self.window];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(handleWindowOcclusionChanged:) name:NSWindowDidMiniaturizeNotification object:self.window];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(handleWindowOcclusionChanged:) name:NSWindowDidDeminiaturizeNotification object:self.window];
+    }
+    [self updateOcclusionState];
     [self updateLayerScale];
 }
 
@@ -386,6 +444,13 @@ static void LDDecodeOutputCallback(
 
 #pragma mark - Zero-Copy VTDecompressionSession -> NV12 Metal / IOSurface Renderer
 
+- (void)disposeDecodeSession:(nullable VTDecompressionSessionRef)sess {
+    if (!sess) return;
+    VTDecompressionSessionWaitForAsynchronousFrames(sess);
+    VTDecompressionSessionInvalidate(sess);
+    CFRelease(sess);
+}
+
 - (void)fallbackToCALayerLocked {
     if (!self.useMetal) return;
     self.useMetal = NO;
@@ -406,36 +471,52 @@ static void LDDecodeOutputCallback(
 }
 
 - (void)triggerMetalFallback {
+    [self.sessionLifecycleLock lock];
+    BOOL didSwitch = NO;
+    CMVideoFormatDescriptionRef fmt = NULL;
     @synchronized(self) {
-        if (!self.useMetal) return;
-        [self fallbackToCALayerLocked];
-        if (self.formatDesc) {
-            [self recreateDecodeSessionLockedWithFormat:self.formatDesc];
+        if (self.useMetal) {
+            [self fallbackToCALayerLocked];
+            didSwitch = YES;
+            if (self.formatDesc) {
+                fmt = (CMVideoFormatDescriptionRef)CFRetain(self.formatDesc);
+            }
         }
     }
-    [self requestKeyframeThrottled];
+    if (didSwitch && fmt) {
+        [self replaceDecodeSessionUnlockedWithFormat:fmt];
+        CFRelease(fmt);
+    }
+    [self.sessionLifecycleLock unlock];
+    if (didSwitch) {
+        [self requestKeyframeThrottled];
+    }
 }
 
-- (BOOL)recreateDecodeSessionLockedWithFormat:(CMVideoFormatDescriptionRef)desc {
+// Caller MUST hold self.sessionLifecycleLock and MUST NOT hold @synchronized(self)
+- (BOOL)replaceDecodeSessionUnlockedWithFormat:(CMVideoFormatDescriptionRef)desc {
     if (!desc) return NO;
-    if (self.decodeSession) {
-        VTDecompressionSessionWaitForAsynchronousFrames(self.decodeSession);
-        VTDecompressionSessionInvalidate(self.decodeSession);
-        CFRelease(self.decodeSession);
+
+    VTDecompressionSessionRef oldSess = NULL;
+    BOOL wantMetal = NO;
+    @synchronized(self) {
+        oldSess = self.decodeSession;
         self.decodeSession = NULL;
+        wantMetal = self.useMetal;
     }
+    [self disposeDecodeSession:oldSess];
 
     NSDictionary *decoderSpec = @{
         (__bridge NSString *)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES
     };
-    OSType outPixFmt = self.useMetal
+    OSType outPixFmt = wantMetal
         ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         : kCVPixelFormatType_32BGRA;
     NSMutableDictionary *destAttrs = [@{
         (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(outPixFmt),
         (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{}
     } mutableCopy];
-    if (self.useMetal) {
+    if (wantMetal) {
         destAttrs[(__bridge NSString *)kCVPixelBufferMetalCompatibilityKey] = @YES;
     }
 
@@ -452,9 +533,11 @@ static void LDDecodeOutputCallback(
         &cb,
         &sess
     );
-    if ((cst != noErr || !sess) && self.useMetal) {
+    if ((cst != noErr || !sess) && wantMetal) {
         LDLogError(@"VTDecompressionSessionCreate with Metal/NV12 failed (%d); falling back to 32BGRA + CALayer", (int)cst);
-        [self fallbackToCALayerLocked];
+        @synchronized(self) {
+            [self fallbackToCALayerLocked];
+        }
         NSDictionary *bgraAttrs = @{
             (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
             (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{}
@@ -477,15 +560,19 @@ static void LDDecodeOutputCallback(
             hw = (hwProp == kCFBooleanTrue);
             CFRelease(hwProp);
         }
-        self.usingHardwareDecode = hw;
-        self.decodeSession = sess;
-        self.consecutiveDecodeErrors = 0;
         CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(desc);
         FourCharCode subType = CMFormatDescriptionGetMediaSubType(desc);
         NSString *cName = (subType == kCMVideoCodecType_HEVC) ? @"HEVC" : @"H264";
-        self.activeCodecName = cName;
+        BOOL nowMetal = NO;
+        @synchronized(self) {
+            self.usingHardwareDecode = hw;
+            self.decodeSession = sess;
+            self.consecutiveDecodeErrors = 0;
+            self.activeCodecName = cName;
+            nowMetal = self.useMetal;
+        }
         LDLogInfo(@"Created VTDecompressionSession codec=%@ dims=%dx%d hw=%d metal=%d",
-                  cName, dims.width, dims.height, hw, self.useMetal);
+                  cName, dims.width, dims.height, hw, nowMetal);
         if (self.onDecodeModeChanged) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (self.onDecodeModeChanged) {
@@ -545,19 +632,26 @@ static void LDDecodeOutputCallback(
 
     if (st != noErr || !newDesc) return;
 
+    [self.sessionLifecycleLock lock];
+    BOOL canAccept = NO;
     @synchronized(self) {
         if (self.decodeSession && VTDecompressionSessionCanAcceptFormatDescription(self.decodeSession, newDesc)) {
             if (self.formatDesc) CFRelease(self.formatDesc);
             self.formatDesc = newDesc;
             self.consecutiveDecodeErrors = 0;
+            canAccept = YES;
         } else {
             if (self.formatDesc) {
                 CFRelease(self.formatDesc);
             }
-            self.formatDesc = newDesc;
-            [self recreateDecodeSessionLockedWithFormat:newDesc];
+            self.formatDesc = (CMVideoFormatDescriptionRef)CFRetain(newDesc);
         }
     }
+    if (!canAccept) {
+        [self replaceDecodeSessionUnlockedWithFormat:newDesc];
+        CFRelease(newDesc);
+    }
+    [self.sessionLifecycleLock unlock];
 
     CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(newDesc);
     if (dims.width > 0 && dims.height > 0) {
@@ -569,18 +663,23 @@ static void LDDecodeOutputCallback(
 
 - (void)invalidateDecoderForRecovery {
     LDLogInfo(@"Invalidating and recreating VTDecompressionSession for recovery");
+    [self.sessionLifecycleLock lock];
+    VTDecompressionSessionRef oldSess = NULL;
+    CMVideoFormatDescriptionRef fmt = NULL;
     @synchronized(self) {
-        if (self.decodeSession) {
-            VTDecompressionSessionWaitForAsynchronousFrames(self.decodeSession);
-            VTDecompressionSessionInvalidate(self.decodeSession);
-            CFRelease(self.decodeSession);
-            self.decodeSession = NULL;
-        }
+        oldSess = self.decodeSession;
+        self.decodeSession = NULL;
         self.consecutiveDecodeErrors = 0;
         if (self.formatDesc) {
-            [self recreateDecodeSessionLockedWithFormat:self.formatDesc];
+            fmt = (CMVideoFormatDescriptionRef)CFRetain(self.formatDesc);
         }
     }
+    [self disposeDecodeSession:oldSess];
+    if (fmt) {
+        [self replaceDecodeSessionUnlockedWithFormat:fmt];
+        CFRelease(fmt);
+    }
+    [self.sessionLifecycleLock unlock];
     [self requestKeyframeThrottled];
 }
 
@@ -673,20 +772,36 @@ static void LDDecodeOutputCallback(
         return;
     }
 
+    atomic_fetch_add(&self->_byteCounter, (uint64_t)frameData.length);
+}
+
+- (void)handleAsyncDecodeError:(OSStatus)status {
+    int streak = 0;
+    @synchronized(self) {
+        self.consecutiveDecodeErrors += 1;
+        streak = self.consecutiveDecodeErrors;
+    }
+    LDLogError(@"VTDecompression async output error=%d streak=%d", (int)status, streak);
+    if (status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr || streak >= 3) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [weakSelf invalidateDecoderForRecovery];
+        });
+    } else {
+        [self requestKeyframeThrottled];
+    }
+}
+
+- (void)presentDecodedImageBuffer:(CVImageBufferRef)imageBuffer {
     @synchronized(self) {
         self.consecutiveDecodeErrors = 0;
     }
     atomic_fetch_add(&self->_frameCounter, 1);
-    atomic_fetch_add(&self->_byteCounter, (uint64_t)frameData.length);
-}
 
-- (void)presentDecodedImageBuffer:(CVImageBufferRef)imageBuffer {
     if (self.useMetal && self.metalRenderer) {
         [self.metalRenderer renderPixelBuffer:imageBuffer];
         return;
     }
-
-    if (!CVPixelBufferGetIOSurface(imageBuffer)) return;
 
     BOOL scheduleMain = NO;
     @synchronized(self) {
@@ -719,6 +834,15 @@ static void LDDecodeOutputCallback(
                 [CATransaction setDisableActions:YES];
                 self.videoLayer.contents = (__bridge id)surf;
                 [CATransaction commit];
+            } else {
+                CGImageRef cgImg = NULL;
+                if (VTCreateCGImageFromCVPixelBuffer(bufToShow, NULL, &cgImg) == noErr && cgImg) {
+                    [CATransaction begin];
+                    [CATransaction setDisableActions:YES];
+                    self.videoLayer.contents = (__bridge id)cgImg;
+                    [CATransaction commit];
+                    CGImageRelease(cgImg);
+                }
             }
             CVPixelBufferRelease(bufToShow);
         }
@@ -728,7 +852,6 @@ static void LDDecodeOutputCallback(
 - (void)applyDirtyTileBGRA:(NSData *)bgraData x:(uint16_t)x y:(uint16_t)y width:(uint16_t)width height:(uint16_t)height {
     if (self.useMetal && self.metalRenderer) {
         [self.metalRenderer applyDirtyTileBGRA:bgraData x:x y:y width:width height:height];
-        atomic_fetch_add(&self->_frameCounter, 1);
     }
 }
 
@@ -928,6 +1051,7 @@ static uint32_t ld_map_momentum_phase(NSEventPhase phase) {
         }
         if (self.onKeyPayload && (event.modifierFlags & NSEventModifierFlagCommand) != 0) {
             uint64_t mods = [self maskedModifiers:event.modifierFlags];
+            [self.releasedCmdKeyCodes addObject:@(event.keyCode)];
             LDKeyPayload down = { .subtype = LDKeyDown, .isRepeat = event.isARepeat ? 1 : 0, .keyCode = event.keyCode, .modifiers = mods };
             self.onKeyPayload(down);
             LDKeyPayload up = { .subtype = LDKeyUp, .isRepeat = 0, .keyCode = event.keyCode, .modifiers = mods };
@@ -939,6 +1063,7 @@ static uint32_t ld_map_momentum_phase(NSEventPhase phase) {
 }
 
 - (void)keyDown:(NSEvent *)event {
+    [self.releasedCmdKeyCodes removeObject:@(event.keyCode)];
     if (!self.onKeyPayload) return;
     LDKeyPayload k;
     k.subtype = LDKeyDown;
@@ -949,6 +1074,10 @@ static uint32_t ld_map_momentum_phase(NSEventPhase phase) {
 }
 
 - (void)keyUp:(NSEvent *)event {
+    if ([self.releasedCmdKeyCodes containsObject:@(event.keyCode)]) {
+        [self.releasedCmdKeyCodes removeObject:@(event.keyCode)];
+        return;
+    }
     if (!self.onKeyPayload) return;
     LDKeyPayload k;
     k.subtype = LDKeyUp;
