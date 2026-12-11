@@ -37,6 +37,61 @@
     [self disable];
 }
 
+- (nullable CGDisplayModeRef)copyBestModeForDisplay:(CGDirectDisplayID)did
+                                         logicalW:(NSUInteger)logicalW
+                                         logicalH:(NSUInteger)logicalH
+                                           pixelW:(NSUInteger)pixelW
+                                           pixelH:(NSUInteger)pixelH
+                                      refreshRate:(double)refreshRate CF_RETURNS_RETAINED {
+    if (did == 0) return NULL;
+    NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
+    CFArrayRef modes = CGDisplayCopyAllDisplayModes(did, (__bridge CFDictionaryRef)opts);
+    if (!modes) return NULL;
+
+    CGDisplayModeRef exactBest = NULL;
+    CGDisplayModeRef pixelFallback = NULL;
+    CFIndex count = CFArrayGetCount(modes);
+    for (CFIndex i = 0; i < count; i++) {
+        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        size_t mw = CGDisplayModeGetWidth(m);
+        size_t mh = CGDisplayModeGetHeight(m);
+        size_t pw = CGDisplayModeGetPixelWidth(m);
+        size_t ph = CGDisplayModeGetPixelHeight(m);
+        double hz = CGDisplayModeGetRefreshRate(m);
+
+        if (mw == logicalW && mh == logicalH && pw == pixelW && ph == pixelH) {
+            if (!exactBest || fabs(hz - refreshRate) < 1.5) {
+                exactBest = m;
+                if (fabs(hz - refreshRate) < 1.5) {
+                    break;
+                }
+            }
+        } else if (!pixelFallback && pw == pixelW && ph == pixelH) {
+            pixelFallback = m;
+        }
+    }
+
+    CGDisplayModeRef chosen = exactBest ? exactBest : pixelFallback;
+    if (chosen) {
+        CGDisplayModeRetain(chosen);
+    }
+    CFRelease(modes);
+    return chosen;
+}
+
+- (void)applyMode:(CGDisplayModeRef)targetMode toDisplay:(CGDirectDisplayID)did {
+    if (!targetMode || did == 0) return;
+    CGDisplayConfigRef cfg = NULL;
+    if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess && cfg != NULL) {
+        CGError err = CGConfigureDisplayWithDisplayMode(cfg, did, targetMode, NULL);
+        if (err == kCGErrorSuccess) {
+            CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+        } else {
+            CGCancelDisplayConfiguration(cfg);
+        }
+    }
+}
+
 - (CGDirectDisplayID)enableWithWidth:(NSUInteger)width
                               height:(NSUInteger)height
                          refreshRate:(double)refreshRate
@@ -100,7 +155,18 @@
             self.activeHiDPI == hiDPI &&
             self.activePhysWmm == reqPhysW &&
             self.activePhysHmm == reqPhysH) {
-            return self.activeDisplayID;
+            CGDisplayModeRef curMode = CGDisplayCopyDisplayMode(self.activeDisplayID);
+            BOOL modeMatches = NO;
+            if (curMode) {
+                modeMatches = (CGDisplayModeGetWidth(curMode) == logicalW &&
+                               CGDisplayModeGetHeight(curMode) == logicalH &&
+                               CGDisplayModeGetPixelWidth(curMode) == pixelW &&
+                               CGDisplayModeGetPixelHeight(curMode) == pixelH);
+                CGDisplayModeRelease(curMode);
+            }
+            if (modeMatches) {
+                return self.activeDisplayID;
+            }
         }
 
         [self disable];
@@ -171,6 +237,12 @@
         // so the main desktop, Dock, and all open app windows move seamlessly onto the 16:10 canvas.
         if (did != 0) {
             usleep(300000);
+            CGDisplayModeRef targetMode = [self copyBestModeForDisplay:did
+                                                              logicalW:logicalW
+                                                              logicalH:logicalH
+                                                                pixelW:pixelW
+                                                                pixelH:pixelH
+                                                           refreshRate:refreshRate];
             CGDirectDisplayID activeIDs[16];
             uint32_t count = 0;
             if (CGGetActiveDisplayList(16, activeIDs, &count) == kCGErrorSuccess) {
@@ -185,6 +257,11 @@
                             changed = YES;
                         }
                     }
+                    if (targetMode != NULL) {
+                        if (CGConfigureDisplayWithDisplayMode(cfg, did, targetMode, NULL) == kCGErrorSuccess) {
+                            changed = YES;
+                        }
+                    }
                     if (changed) {
                         CGError err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
                         if (err != kCGErrorSuccess) {
@@ -194,6 +271,22 @@
                         CGCancelDisplayConfiguration(cfg);
                     }
                 }
+            }
+            if (targetMode != NULL) {
+                BOOL okMode = NO;
+                CGDisplayModeRef afterMode = CGDisplayCopyDisplayMode(did);
+                if (afterMode) {
+                    okMode = (CGDisplayModeGetWidth(afterMode) == logicalW &&
+                              CGDisplayModeGetHeight(afterMode) == logicalH &&
+                              CGDisplayModeGetPixelWidth(afterMode) == pixelW &&
+                              CGDisplayModeGetPixelHeight(afterMode) == pixelH);
+                    CGDisplayModeRelease(afterMode);
+                }
+                if (!okMode) {
+                    usleep(100000);
+                    [self applyMode:targetMode toDisplay:did];
+                }
+                CGDisplayModeRelease(targetMode);
             }
         }
 
