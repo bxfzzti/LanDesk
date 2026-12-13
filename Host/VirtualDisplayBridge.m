@@ -1,7 +1,36 @@
 #import "VirtualDisplayBridge.h"
 #import <objc/runtime.h>
-#import <objc/message.h>
 #include <unistd.h>
+
+@protocol LDPrivateCGVirtualDisplayDescriptor <NSObject>
+@property (nonatomic, strong) dispatch_queue_t queue;
+@property (nonatomic, copy) NSString *name;
+@property (nonatomic, assign) unsigned int maxPixelsWide;
+@property (nonatomic, assign) unsigned int maxPixelsHigh;
+@property (nonatomic, assign) CGSize sizeInMillimeters;
+@property (nonatomic, assign) unsigned int vendorID;
+@property (nonatomic, assign) unsigned int productID;
+@property (nonatomic, assign) unsigned int serialNum;
+@property (nonatomic, assign) CGPoint redPrimary;
+@property (nonatomic, assign) CGPoint greenPrimary;
+@property (nonatomic, assign) CGPoint bluePrimary;
+@property (nonatomic, assign) CGPoint whitePoint;
+@end
+
+@protocol LDPrivateCGVirtualDisplayMode <NSObject>
+- (nullable instancetype)initWithWidth:(unsigned int)width height:(unsigned int)height refreshRate:(double)refreshRate;
+@end
+
+@protocol LDPrivateCGVirtualDisplaySettings <NSObject>
+@property (nonatomic, assign) unsigned int hiDPI;
+@property (nonatomic, copy) NSArray *modes;
+@end
+
+@protocol LDPrivateCGVirtualDisplay <NSObject>
+- (nullable instancetype)initWithDescriptor:(id)descriptor;
+- (BOOL)applySettings:(id)settings;
+@property (nonatomic, readonly) CGDirectDisplayID displayID;
+@end
 
 @interface LDVirtualDisplayController ()
 @property (nonatomic, strong, nullable) id virtualDisplay;
@@ -176,55 +205,48 @@
         Class settingsCls = NSClassFromString(@"CGVirtualDisplaySettings");
         Class dispCls = NSClassFromString(@"CGVirtualDisplay");
 
-        id descriptor = [[descCls alloc] init];
+        id<LDPrivateCGVirtualDisplayDescriptor> descriptor = [[descCls alloc] init];
         if (!descriptor) return 0;
 
-        ((void (*)(id, SEL, dispatch_queue_t))objc_msgSend)(descriptor, @selector(setQueue:), self.displayQueue);
-        ((void (*)(id, SEL, NSString *))objc_msgSend)(descriptor, @selector(setName:), name ?: @"LanDesk Virtual");
+        descriptor.queue = self.displayQueue;
+        descriptor.name = name ?: @"LanDesk Virtual";
 
-        ((void (*)(id, SEL, unsigned int))objc_msgSend)(descriptor, @selector(setMaxPixelsWide:), (unsigned int)pixelW);
-        ((void (*)(id, SEL, unsigned int))objc_msgSend)(descriptor, @selector(setMaxPixelsHigh:), (unsigned int)pixelH);
-        ((void (*)(id, SEL, CGSize))objc_msgSend)(descriptor, @selector(setSizeInMillimeters:), CGSizeMake(mmWidth, mmHeight));
-        ((void (*)(id, SEL, unsigned int))objc_msgSend)(descriptor, @selector(setVendorID:), 0x4C44u);
-        ((void (*)(id, SEL, unsigned int))objc_msgSend)(descriptor, @selector(setProductID:), 0x1610u);
-        ((void (*)(id, SEL, unsigned int))objc_msgSend)(descriptor, @selector(setSerialNum:), 0x0001u);
-        ((void (*)(id, SEL, CGPoint))objc_msgSend)(descriptor, @selector(setRedPrimary:), CGPointMake(0.6400, 0.3300));
-        ((void (*)(id, SEL, CGPoint))objc_msgSend)(descriptor, @selector(setGreenPrimary:), CGPointMake(0.3000, 0.6000));
-        ((void (*)(id, SEL, CGPoint))objc_msgSend)(descriptor, @selector(setBluePrimary:), CGPointMake(0.1500, 0.0600));
-        ((void (*)(id, SEL, CGPoint))objc_msgSend)(descriptor, @selector(setWhitePoint:), CGPointMake(0.3127, 0.3290));
+        descriptor.maxPixelsWide = (unsigned int)pixelW;
+        descriptor.maxPixelsHigh = (unsigned int)pixelH;
+        descriptor.sizeInMillimeters = CGSizeMake(mmWidth, mmHeight);
+        descriptor.vendorID = 0x4C44u;
+        descriptor.productID = 0x1610u;
+        descriptor.serialNum = 0x0001u;
+        descriptor.redPrimary = CGPointMake(0.6400, 0.3300);
+        descriptor.greenPrimary = CGPointMake(0.3000, 0.6000);
+        descriptor.bluePrimary = CGPointMake(0.1500, 0.0600);
+        descriptor.whitePoint = CGPointMake(0.3127, 0.3290);
 
-        id display = ((id (*)(id, SEL, id))objc_msgSend)([dispCls alloc], @selector(initWithDescriptor:), descriptor);
+        id<LDPrivateCGVirtualDisplay> display = [(id<LDPrivateCGVirtualDisplay>)[dispCls alloc] initWithDescriptor:descriptor];
         if (!display) return 0;
 
-        id modeMain = ((id (*)(id, SEL, unsigned int, unsigned int, double))objc_msgSend)(
-            [modeCls alloc],
-            @selector(initWithWidth:height:refreshRate:),
-            (unsigned int)logicalW,
-            (unsigned int)logicalH,
-            refreshRate
-        );
-        id modeNative = ((id (*)(id, SEL, unsigned int, unsigned int, double))objc_msgSend)(
-            [modeCls alloc],
-            @selector(initWithWidth:height:refreshRate:),
-            (unsigned int)pixelW,
-            (unsigned int)pixelH,
-            refreshRate
-        );
+        id<LDPrivateCGVirtualDisplayMode> modeMain = [(id<LDPrivateCGVirtualDisplayMode>)[modeCls alloc] initWithWidth:(unsigned int)logicalW
+                                                                                                              height:(unsigned int)logicalH
+                                                                                                         refreshRate:refreshRate];
+        id<LDPrivateCGVirtualDisplayMode> modeNative = [(id<LDPrivateCGVirtualDisplayMode>)[modeCls alloc] initWithWidth:(unsigned int)pixelW
+                                                                                                                height:(unsigned int)pixelH
+                                                                                                           refreshRate:refreshRate];
 
         NSMutableArray *modes = [NSMutableArray array];
         if (modeMain) [modes addObject:modeMain];
         if (modeNative && (pixelW != logicalW || pixelH != logicalH)) [modes addObject:modeNative];
 
-        id settings = [[settingsCls alloc] init];
-        ((void (*)(id, SEL, unsigned int))objc_msgSend)(settings, @selector(setHiDPI:), hiDPI ? 1u : 0u);
-        ((void (*)(id, SEL, NSArray *))objc_msgSend)(settings, @selector(setModes:), modes);
+        id<LDPrivateCGVirtualDisplaySettings> settings = [[settingsCls alloc] init];
+        if (!settings) return 0;
+        settings.hiDPI = hiDPI ? 1u : 0u;
+        settings.modes = modes;
 
-        BOOL applied = ((BOOL (*)(id, SEL, id))objc_msgSend)(display, @selector(applySettings:), settings);
+        BOOL applied = [display applySettings:settings];
         if (!applied) {
             return 0;
         }
 
-        CGDirectDisplayID did = ((CGDirectDisplayID (*)(id, SEL))objc_msgSend)(display, @selector(displayID));
+        CGDirectDisplayID did = display.displayID;
         self.virtualDisplay = display;
         self.activeDisplayID = did;
         self.activeWidth = width;
