@@ -67,8 +67,8 @@ final class VideoEncoder {
         queue.async {
             if reencodeLastFrame, self.session != nil, let pb = self.lastPixelBuffer {
                 let nowNs = DispatchTime.now().uptimeNanoseconds
-                let elapsed = nowNs >= self.lastForcedIdrAtNs ? (nowNs - self.lastForcedIdrAtNs) : 150_000_000
-                guard elapsed >= 150_000_000 else {
+                let elapsed = nowNs >= self.lastForcedIdrAtNs ? (nowNs - self.lastForcedIdrAtNs) : 100_000_000
+                guard elapsed >= 100_000_000 else {
                     return
                 }
                 self.lastForcedIdrAtNs = nowNs

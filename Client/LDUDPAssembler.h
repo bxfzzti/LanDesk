@@ -14,6 +14,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)reset;
 - (void)noteExternalKeyframeDelivered;
+- (BOOL)hasActiveRecoveryWork;
+- (BOOL)expireStaleSlotsAtNow:(CFTimeInterval)now;
 
 - (nullable NSData *)ingestHeader:(const LDUdpHeader *)hdr
                           payload:(nullable const uint8_t *)payload

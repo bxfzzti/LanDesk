@@ -861,7 +861,7 @@ static void LDDecodeOutputCallback(
 
 - (void)requestKeyframeThrottled {
     NSTimeInterval now = NSDate.date.timeIntervalSince1970;
-    if (now - self.lastKeyframeRequestAt > 0.35 && self.onNeedKeyframe) {
+    if (now - self.lastKeyframeRequestAt > 0.15 && self.onNeedKeyframe) {
         self.lastKeyframeRequestAt = now;
         self.onNeedKeyframe();
     }

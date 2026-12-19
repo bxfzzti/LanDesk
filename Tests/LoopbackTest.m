@@ -732,18 +732,107 @@ static void testUDPCryptoAndFECRecovery(void) {
     pHdr.timestampMs = 1348;
     NSData *gapDrop = [asmblr ingestHeader:&pHdr payload:dummyP outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey];
     assertTrue(gapDrop == nil && needKey == YES && asmblr.waitingForKeyframe == YES, "missing frame triggers keyframe wait");
-    usleep(460000);
+    usleep(200000);
     pHdr.frameId = 9;
     NSData *retryDrop = [asmblr ingestHeader:&pHdr payload:dummyP outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey];
-    assertTrue(retryDrop == nil && needKey == YES, "waitingForKeyframe must retry keyframe request if recovery IDR was lost");
+    assertTrue(retryDrop == nil && needKey == YES, "waitingForKeyframe must retry keyframe request within 200ms if recovery IDR was lost");
     [asmblr noteExternalKeyframeDelivered];
-    assertTrue(asmblr.waitingForKeyframe == NO, "TCP external IDR notification must clear UDP waitingForKeyframe");
+    assertTrue(asmblr.waitingForKeyframe == NO && ![asmblr hasActiveRecoveryWork], "TCP external IDR notification must clear UDP waitingForKeyframe");
     pHdr.frameId = 10;
     NSData *resumedP = [asmblr ingestHeader:&pHdr payload:dummyP outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey];
     assertTrue(resumedP != nil && resumedP.length == 32 && outKey == NO && !needKey,
                "UDP P-frame must resume cleanly after external TCP IDR");
 
-    printf("PASS: UDP AES-128-CTR + HMAC-SHA256 + XOR-FEC recovery & gap resync verified\n");
+    // 6. 4-way within-frame FEC group interleaving absorbs a 4-packet consecutive Wi-Fi burst drop
+    const uint16_t ilChunks = 32; // 4 FEC groups x 8 shards
+    const NSUInteger ilFrameLen = (NSUInteger)ilChunks * LD_UDP_MAX_CHUNK;
+    NSMutableData *ilOrig = [NSMutableData dataWithLength:ilFrameLen];
+    uint8_t *ilBytes = (uint8_t *)ilOrig.mutableBytes;
+    for (NSUInteger i = 0; i < ilFrameLen; i++) {
+        ilBytes[i] = (uint8_t)((i * 131 + 7) & 0xFF);
+    }
+    uint64_t fecBefore = asmblr.fecRecoveredPackets;
+    NSData *ilAssembled = nil;
+    int wireIdx = 0;
+    for (uint16_t offInGroup = 0; offInGroup < LD_UDP_FEC_GROUP; offInGroup++) {
+        for (uint16_t g = 0; g < 4; g++) {
+            uint16_t sIdx = (uint16_t)(g * LD_UDP_FEC_GROUP + offInGroup);
+            int curWire = wireIdx++;
+            // Drop 4 consecutive wire packets (offset 3 across all 4 interleaved groups)
+            if (curWire >= 12 && curWire < 16) continue;
+            LDUdpHeader ch;
+            memset(&ch, 0, sizeof(ch));
+            ch.type = LDUdpVideoChunk;
+            ch.flags = 0;
+            ch.sessionId = 1;
+            ch.frameId = 11;
+            ch.shardIdx = sIdx;
+            ch.shardCount = ilChunks;
+            ch.timestampMs = 1380;
+            ch.payloadLen = LD_UDP_MAX_CHUNK;
+            ch.origLen = LD_UDP_MAX_CHUNK;
+            ilAssembled = [asmblr ingestHeader:&ch
+                                       payload:(ilBytes + (size_t)sIdx * LD_UDP_MAX_CHUNK)
+                                 outIsKeyframe:&outKey
+                                outTimestampMs:&outTs
+                               outNeedKeyframe:&needKey];
+            assertTrue(ilAssembled == nil && !needKey, "interleaved frame waits for FEC without requesting keyframe");
+        }
+    }
+    for (uint16_t g = 0; g < 4; g++) {
+        uint8_t fecBuf[LD_UDP_MAX_CHUNK];
+        memset(fecBuf, 0, sizeof(fecBuf));
+        uint16_t xorLen = 0;
+        for (uint16_t j = 0; j < LD_UDP_FEC_GROUP; j++) {
+            uint16_t sIdx = (uint16_t)(g * LD_UDP_FEC_GROUP + j);
+            xorLen ^= (uint16_t)LD_UDP_MAX_CHUNK;
+            ld_xor_bytes(fecBuf, ilBytes + (size_t)sIdx * LD_UDP_MAX_CHUNK, LD_UDP_MAX_CHUNK);
+        }
+        LDUdpHeader fh;
+        memset(&fh, 0, sizeof(fh));
+        fh.type = LDUdpVideoFec;
+        fh.flags = 0;
+        fh.sessionId = 1;
+        fh.frameId = 11;
+        fh.shardIdx = (uint16_t)(g * LD_UDP_FEC_GROUP);
+        fh.shardCount = LD_UDP_FEC_GROUP;
+        fh.timestampMs = 1380;
+        fh.payloadLen = LD_UDP_MAX_CHUNK;
+        fh.origLen = xorLen;
+        ilAssembled = [asmblr ingestHeader:&fh payload:fecBuf outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey];
+    }
+    assertTrue(ilAssembled != nil && ilAssembled.length == ilFrameLen && !needKey,
+               "4-way interleaved FEC must recover a 4-packet consecutive burst drop completely");
+    assertTrue(memcmp(ilAssembled.bytes, ilOrig.bytes, ilFrameLen) == 0,
+               "4-way interleaved recovered frame must match byte-for-byte");
+    assertTrue(asmblr.fecRecoveredPackets == fecBefore + 4, "all 4 dropped shards must be FEC-recovered");
+    assertTrue(![asmblr hasActiveRecoveryWork], "assembler must report idle after clean frame delivery");
+
+    // 7. Static-screen stale-slot expiration: incomplete P-frame expires at ~40ms even when no new packets arrive
+    uint64_t dropsBefore = asmblr.droppedFrames;
+    LDUdpHeader staleP;
+    memset(&staleP, 0, sizeof(staleP));
+    staleP.type = LDUdpVideoChunk;
+    staleP.flags = 0;
+    staleP.sessionId = 1;
+    staleP.frameId = 12;
+    staleP.shardIdx = 0;
+    staleP.shardCount = 2;
+    staleP.timestampMs = 1400;
+    staleP.payloadLen = 32;
+    staleP.origLen = 32;
+    NSData *staleRes = [asmblr ingestHeader:&staleP payload:dummyP outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey];
+    assertTrue(staleRes == nil && !needKey && [asmblr hasActiveRecoveryWork], "incomplete P-frame marks recovery work active");
+    assertTrue(![asmblr expireStaleSlotsAtNow:CACurrentMediaTime()], "fresh incomplete P-frame must not expire immediately");
+    usleep(45000);
+    assertTrue([asmblr expireStaleSlotsAtNow:CACurrentMediaTime()] == YES,
+               "incomplete P-frame must expire after 40ms even with zero subsequent packets (static screen)");
+    assertTrue(asmblr.waitingForKeyframe == YES && asmblr.droppedFrames == dropsBefore + 1,
+               "stale P-frame expiration must enter waitingForKeyframe and record drop");
+    [asmblr noteExternalKeyframeDelivered];
+    assertTrue(![asmblr hasActiveRecoveryWork], "external keyframe clears active recovery work");
+
+    printf("PASS: UDP AES-128-CTR + HMAC-SHA256 + XOR-FEC (4-way burst & 40ms static-screen expiry) verified\n");
 }
 
 static void testClientVideoQueueNoDeathSpiral(void) {

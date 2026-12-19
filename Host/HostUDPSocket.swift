@@ -364,7 +364,7 @@ final class HostUDPSocket {
             let err = errno
             if err == ENOBUFS || err == EAGAIN || err == EWOULDBLOCK {
                 if attempt < 3 {
-                    usleep(50)
+                    usleep(20)
                     continue
                 }
                 return false
@@ -566,64 +566,96 @@ final class HostUDPSocket {
             }
             sentAttempted = true
             let groupSize = Int(LD_UDP_FEC_GROUP)
+            let numGroups = (chunkCount + groupSize - 1) / groupSize
+            let interleaveStride = (numGroups >= 4) ? 4 : ((numGroups >= 2) ? 2 : 1)
+
+            // Deadline-compensated burst pacing with a hard per-frame ceiling so OS timer jitter
+            // under heavy host load cannot stretch a single app-switch frame across >16.6ms.
+            let frameStartNs = DispatchTime.now().uptimeNanoseconds
+            let paceEnabled = (chunkCount > 32)
+            let burstPkts = 16
+            let burstIntervalNs: UInt64 = 160_000 // 160us per 16 packets (~22KB)
+            let maxTotalPaceNs: UInt64 = isKey ? 5_000_000 : 3_500_000
             var pktsSentInFrame = 0
-            var paceSleeps = 0
             let paceIfNeeded = {
                 pktsSentInFrame += 1
-                if chunkCount > 24 && (pktsSentInFrame % 8) == 0 && paceSleeps < 32 {
-                    usleep(250)
-                    paceSleeps += 1
+                guard paceEnabled, (pktsSentInFrame % burstPkts) == 0 else { return }
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                let elapsedNs = nowNs >= frameStartNs ? (nowNs - frameStartNs) : maxTotalPaceNs
+                if elapsedNs >= maxTotalPaceNs { return }
+                let burstIdx = UInt64(pktsSentInFrame / burstPkts)
+                let targetNs = min(maxTotalPaceNs, burstIdx * burstIntervalNs)
+                if targetNs > elapsedNs {
+                    let sleepUs = UInt32((targetNs - elapsedNs) / 1000)
+                    if sleepUs >= 40 {
+                        usleep(min(sleepUs, 500))
+                    }
                 }
             }
 
-            var gStart = 0
-            while gStart < chunkCount {
-                let gLen = min(groupSize, chunkCount - gStart)
-                var maxLen = 0
-                for j in 0..<gLen {
-                    let i = gStart + j
-                    let offset = i * maxChunk
-                    let shardLen = min(maxChunk, data.count - offset)
-                    if shardLen > maxLen { maxLen = shardLen }
-                    var hdr = LDUdpHeader()
-                    hdr.type = packetType
-                    hdr.flags = isKey ? 1 : 0
-                    hdr.sessionId = sid
-                    hdr.frameId = frameId
-                    hdr.shardIdx = UInt16(i)
-                    hdr.shardCount = UInt16(chunkCount)
-                    hdr.timestampMs = tsMs
-                    hdr.payloadLen = UInt16(shardLen)
-                    hdr.origLen = UInt16(shardLen)
-                    if !sendToActivePeer(header: &hdr, payload: shardLen > 0 ? base.advanced(by: offset) : nil) {
-                        failedShards += 1
+            var gBlock = 0
+            while gBlock < numGroups {
+                let batchGroups = min(interleaveStride, numGroups - gBlock)
+                // Send data shards round-robin across up to 4 FEC groups so a 2-4 packet Wi-Fi
+                // burst drop hits at most 1 shard per group and is 100% recovered by XOR-FEC.
+                for offsetInGroup in 0..<groupSize {
+                    for k in 0..<batchGroups {
+                        let i = (gBlock + k) * groupSize + offsetInGroup
+                        if i >= chunkCount { continue }
+                        let offset = i * maxChunk
+                        let shardLen = min(maxChunk, data.count - offset)
+                        var hdr = LDUdpHeader()
+                        hdr.type = packetType
+                        hdr.flags = isKey ? 1 : 0
+                        hdr.sessionId = sid
+                        hdr.frameId = frameId
+                        hdr.shardIdx = UInt16(i)
+                        hdr.shardCount = UInt16(chunkCount)
+                        hdr.timestampMs = tsMs
+                        hdr.payloadLen = UInt16(shardLen)
+                        hdr.origLen = UInt16(shardLen)
+                        if !sendToActivePeer(header: &hdr, payload: shardLen > 0 ? base.advanced(by: offset) : nil) {
+                            failedShards += 1
+                        }
+                        paceIfNeeded()
                     }
-                    paceIfNeeded()
                 }
 
-                if withFec && maxLen > 0 {
-                    memset(fecScratch, 0, maxLen)
-                    var xorLen: UInt16 = 0
-                    for j in 0..<gLen {
-                        let sOff = (gStart + j) * maxChunk
-                        let sLen = min(maxChunk, data.count - sOff)
-                        xorLen ^= UInt16(sLen)
-                        ld_xor_bytes(fecScratch, base.advanced(by: sOff), sLen)
+                if withFec {
+                    for k in 0..<batchGroups {
+                        let gStart = (gBlock + k) * groupSize
+                        let gLen = min(groupSize, chunkCount - gStart)
+                        var maxLen = 0
+                        for j in 0..<gLen {
+                            let sOff = (gStart + j) * maxChunk
+                            let sLen = min(maxChunk, data.count - sOff)
+                            if sLen > maxLen { maxLen = sLen }
+                        }
+                        if maxLen > 0 {
+                            memset(fecScratch, 0, maxLen)
+                            var xorLen: UInt16 = 0
+                            for j in 0..<gLen {
+                                let sOff = (gStart + j) * maxChunk
+                                let sLen = min(maxChunk, data.count - sOff)
+                                xorLen ^= UInt16(sLen)
+                                ld_xor_bytes(fecScratch, base.advanced(by: sOff), sLen)
+                            }
+                            var fecHdr = LDUdpHeader()
+                            fecHdr.type = UInt8(LDUdpVideoFec.rawValue)
+                            fecHdr.flags = isKey ? 1 : 0
+                            fecHdr.sessionId = sid
+                            fecHdr.frameId = frameId
+                            fecHdr.shardIdx = UInt16(gStart)
+                            fecHdr.shardCount = UInt16(gLen)
+                            fecHdr.timestampMs = tsMs
+                            fecHdr.payloadLen = UInt16(maxLen)
+                            fecHdr.origLen = xorLen
+                            _ = sendToActivePeer(header: &fecHdr, payload: fecScratch)
+                            paceIfNeeded()
+                        }
                     }
-                    var fecHdr = LDUdpHeader()
-                    fecHdr.type = UInt8(LDUdpVideoFec.rawValue)
-                    fecHdr.flags = isKey ? 1 : 0
-                    fecHdr.sessionId = sid
-                    fecHdr.frameId = frameId
-                    fecHdr.shardIdx = UInt16(gStart)
-                    fecHdr.shardCount = UInt16(gLen)
-                    fecHdr.timestampMs = tsMs
-                    fecHdr.payloadLen = UInt16(maxLen)
-                    fecHdr.origLen = xorLen
-                    _ = sendToActivePeer(header: &fecHdr, payload: fecScratch)
-                    paceIfNeeded()
                 }
-                gStart += groupSize
+                gBlock += batchGroups
             }
         }
         stateLock.lock()

@@ -43,6 +43,7 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 @property (nonatomic, strong, nullable) dispatch_source_t pingTimer;
 @property (nonatomic, strong, nullable) dispatch_source_t connectTimeoutTimer;
 @property (nonatomic, strong, nullable) dispatch_source_t udpProbeTimer;
+@property (nonatomic, strong, nullable) dispatch_source_t udpStaleTimer;
 
 @property (nonatomic, assign, readwrite) BOOL isConnected;
 @property (nonatomic, assign, readwrite) BOOL isAuthenticated;
@@ -133,7 +134,7 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
     BOOL shouldSend = NO;
     CFTimeInterval now = CACurrentMediaTime();
     [self.videoGateLock lock];
-    if ((now - self.lastUnifiedKeyframeReqAt) >= 0.35) {
+    if ((now - self.lastUnifiedKeyframeReqAt) >= 0.15) {
         self.lastUnifiedKeyframeReqAt = now;
         shouldSend = YES;
     }
@@ -195,6 +196,10 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
     if (_udpProbeTimer) {
         dispatch_source_cancel(_udpProbeTimer);
         _udpProbeTimer = nil;
+    }
+    if (_udpStaleTimer) {
+        dispatch_source_cancel(_udpStaleTimer);
+        _udpStaleTimer = nil;
     }
     if (_udpReadSource) {
         dispatch_source_cancel(_udpReadSource);
@@ -850,6 +855,7 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
                 if (isKey) {
                     dispatch_async(self.udpQueue, ^{
                         [self.udpAssembler noteExternalKeyframeDelivered];
+                        [self syncUDPStaleTimerLocked];
                     });
                 }
                 [self enqueueVideoFramePayload:payload isKeyframe:isKey timestampMs:ts];
@@ -1369,7 +1375,7 @@ static void ld_set_socket_buf_best_effort(int fd, int optname, const int *sizes,
         self.lastUnifiedKeyframeReqAt = 0;
     } else {
         if (self.waitingForKeyframe) {
-            if (now - self.lastUnifiedKeyframeReqAt >= 0.35) {
+            if (now - self.lastUnifiedKeyframeReqAt >= 0.15) {
                 self.lastUnifiedKeyframeReqAt = now;
                 shouldSendReq = YES;
             }
@@ -1384,7 +1390,7 @@ static void ld_set_socket_buf_best_effort(int fd, int optname, const int *sizes,
             self.waitingForKeyframe = YES;
             self.decodeEpoch += 1;
             self.activeDecodeFrames = 0;
-            if (now - self.lastUnifiedKeyframeReqAt >= 0.35) {
+            if (now - self.lastUnifiedKeyframeReqAt >= 0.15) {
                 self.lastUnifiedKeyframeReqAt = now;
                 shouldSendReq = YES;
             }
@@ -1436,6 +1442,37 @@ static void ld_set_socket_buf_best_effort(int fd, int optname, const int *sizes,
     }
 }
 
+- (void)syncUDPStaleTimerLocked {
+    BOOL needTimer = (self.udpFd >= 0 && self.usingUDPTransport && [self.udpAssembler hasActiveRecoveryWork]);
+    if (needTimer) {
+        if (!self.udpStaleTimer) {
+            dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.udpQueue);
+            dispatch_source_set_timer(t,
+                                      dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC),
+                                      20 * NSEC_PER_MSEC,
+                                      5 * NSEC_PER_MSEC);
+            __weak typeof(self) weakSelf = self;
+            dispatch_source_set_event_handler(t, ^{
+                __strong typeof(weakSelf) self = weakSelf;
+                if (!self) return;
+                if (self.udpFd < 0 || !self.usingUDPTransport) {
+                    [self syncUDPStaleTimerLocked];
+                    return;
+                }
+                if ([self.udpAssembler expireStaleSlotsAtNow:CACurrentMediaTime()]) {
+                    [self requestKeyframeThrottled];
+                }
+                [self syncUDPStaleTimerLocked];
+            });
+            dispatch_resume(t);
+            self.udpStaleTimer = t;
+        }
+    } else if (self.udpStaleTimer) {
+        dispatch_source_cancel(self.udpStaleTimer);
+        self.udpStaleTimer = nil;
+    }
+}
+
 - (void)stopUDPTransportNotify:(BOOL)notify {
     atomic_fetch_add(&_udpGeneration, 1);
     [self updateUsingUDP:NO notify:notify];
@@ -1443,6 +1480,10 @@ static void ld_set_socket_buf_best_effort(int fd, int optname, const int *sizes,
         if (self.udpProbeTimer) {
             dispatch_source_cancel(self.udpProbeTimer);
             self.udpProbeTimer = nil;
+        }
+        if (self.udpStaleTimer) {
+            dispatch_source_cancel(self.udpStaleTimer);
+            self.udpStaleTimer = nil;
         }
         [self closeUDPSocketLocked];
         self.udpSessionId = 0;
@@ -1474,6 +1515,10 @@ static void ld_set_socket_buf_best_effort(int fd, int optname, const int *sizes,
         if (self.udpProbeTimer) {
             dispatch_source_cancel(self.udpProbeTimer);
             self.udpProbeTimer = nil;
+        }
+        if (self.udpStaleTimer) {
+            dispatch_source_cancel(self.udpStaleTimer);
+            self.udpStaleTimer = nil;
         }
         [self closeUDPSocketLocked];
 
@@ -1631,7 +1676,7 @@ static void ld_set_socket_buf_best_effort(int fd, int optname, const int *sizes,
     uint8_t rawBuf[LD_UDP_MAX_PACKET + 32];
     uint8_t plain[LD_UDP_MAX_CHUNK];
 
-    for (int iter = 0; iter < 64; iter++) {
+    for (int iter = 0; iter < 256; iter++) {
         if (atomic_load(&_udpGeneration) != gen || self.udpFd != sfd) break;
         ssize_t n = recv(sfd, rawBuf, sizeof(rawBuf), 0);
         if (n < 0) {
@@ -1758,6 +1803,7 @@ static void ld_set_socket_buf_best_effort(int fd, int optname, const int *sizes,
                 break;
         }
     }
+    [self syncUDPStaleTimerLocked];
 }
 
 @end
