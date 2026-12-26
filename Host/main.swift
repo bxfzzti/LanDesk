@@ -323,7 +323,27 @@ private func runHostComponentSelfTests(h264OutPath: String) -> Int32 {
         }
         let encoded = aEnc.encodeSyncForTest(pcm: pcm)
         assertHost(encoded != nil && encoded!.count >= 20 && encoded!.count < 300, "AAC-ELD must compress 2048B PCM into ~40..250B packet")
-        print("PASS: Host AudioEncoder AAC-ELD verified (cookie=\(aEnc.magicCookie.count)B, 2048B -> \(encoded!.count)B)")
+        // Verify flushForSilence() preserves monotonic seq across silence gaps (prevents client dropping resumed audio)
+        let seqSem = DispatchSemaphore(value: 0)
+        var seqList: [UInt16] = []
+        let seqLock = NSLock()
+        aEnc.onEncodedFrame = { _, seq, _ in
+            seqLock.lock()
+            seqList.append(seq)
+            let cnt = seqList.count
+            seqLock.unlock()
+            if cnt >= 2 { seqSem.signal() }
+        }
+        aEnc.encode(pcm: pcm, timestampMs: 10)
+        aEnc.flushForSilence()
+        aEnc.encode(pcm: pcm, timestampMs: 600)
+        assertHost(seqSem.wait(timeout: .now() + 2.0) == .success, "AudioEncoder must emit frames before & after flushForSilence")
+        seqLock.lock()
+        let seq1 = seqList[0]
+        let seq2 = seqList[1]
+        seqLock.unlock()
+        assertHost(Int16(bitPattern: seq2 &- seq1) > 0, "AudioEncoder flushForSilence must keep seq strictly monotonic (\(seq1) -> \(seq2))")
+        print("PASS: Host AudioEncoder AAC-ELD & silence seq continuity verified (cookie=\(aEnc.magicCookie.count)B, 2048B -> \(encoded!.count)B, seq \(seq1)->\(seq2))")
     }
 
     // 1g. Verify DirtyTileEncoder micro-tile fast path (<=3% area), >=6x text compression gate, and idle refinement pass
@@ -409,9 +429,41 @@ private func runHostComponentSelfTests(h264OutPath: String) -> Int32 {
     injector.handleMouse(LDMousePayload(subtype: UInt8(LDMouseScroll.rawValue), clickCount: 0, buttonNumber: 0, scrollFlags: (2 | (1 << 16)), normX: 0.5, normY: 0.5, deltaX: 0, deltaY: -18.5))
     injector.handleMouse(LDMousePayload(subtype: UInt8(LDMouseScroll.rawValue), clickCount: 0, buttonNumber: 0, scrollFlags: (4 | (1 << 16)), normX: 0.5, normY: 0.5, deltaX: 0, deltaY: 0))
     assertHost(injector.currentModifiers.isEmpty, "trackpad scroll sequence must not stick modifiers")
+    // Verify non-finite scroll/pointer floats do not trap InputInjector
+    injector.handleMouse(LDMousePayload(subtype: UInt8(LDMouseScroll.rawValue), clickCount: 0, buttonNumber: 0, scrollFlags: (2 | (1 << 16)), normX: .nan, normY: .infinity, deltaX: .nan, deltaY: -.infinity))
+    injector.handleMouse(LDMousePayload(subtype: UInt8(LDMouseMove.rawValue), clickCount: 0, buttonNumber: 0, scrollFlags: 0, normX: .infinity, normY: -.nan, deltaX: 0, deltaY: 0))
     let combined = CGEventSource.flagsState(.combinedSessionState)
     assertHost(!combined.contains(.maskCommand) && !combined.contains(.maskShift), "combinedSessionState must have no stuck Cmd/Shift after resetState")
-    print("PASS: Host InputInjector modifier state & trackpad scroll non-stick verified")
+    print("PASS: Host InputInjector modifier state, NaN/Inf guard & trackpad scroll non-stick verified")
+
+    // 2b. FileReceiver path traversal & overflow defense
+    do {
+        let fr = FileReceiver()
+        let badIdJson = try! JSONSerialization.data(withJSONObject: ["id": "../../pwn", "name": "a.txt", "size": 4])
+        let badIdRes = fr.handleBegin(badIdJson)
+        assertHost(!badIdRes.ok, "FileReceiver must reject path-traversal transfer id")
+
+        let dotNameJson = try! JSONSerialization.data(withJSONObject: ["id": "overflow_test_1", "name": "..", "size": 4])
+        let dotRes = fr.handleBegin(dotNameJson)
+        assertHost(dotRes.ok, "FileReceiver must sanitize '..' filename safely")
+        var overChunk = Data()
+        let tidBytes = Data("overflow_test_1".utf8)
+        overChunk.append(UInt8(tidBytes.count))
+        overChunk.append(tidBytes)
+        overChunk.append(Data(repeating: 0x41, count: 8)) // exceeds expectedSize=4
+        fr.handleChunk(overChunk)
+
+        let endSem = DispatchSemaphore(value: 0)
+        var endOK = true
+        let endJson = try! JSONSerialization.data(withJSONObject: ["id": "overflow_test_1"])
+        fr.handleEnd(endJson) { ack in
+            endOK = (ack["ok"] as? Bool) ?? true
+            endSem.signal()
+        }
+        assertHost(endSem.wait(timeout: .now() + 2.0) == .success && !endOK, "FileReceiver must abort transfer when chunks exceed expectedSize")
+        fr.cancelAll()
+        print("PASS: Host FileReceiver path-traversal & size-overflow defenses verified")
+    }
 
     // 3. Real LanShareServer HTTP endpoints (/ , /update.sh , /LanDeskClient.zip)
     let share = LanShareServer()
@@ -421,7 +473,9 @@ private func runHostComponentSelfTests(h264OutPath: String) -> Int32 {
     }
     let httpSem = DispatchSemaphore(value: 0)
     var indexOK = false
+    var pinHiddenOK = false
     var updateScriptOK = false
+    var hostInjectionBlockedOK = false
     var zipOK = false
 
     Task {
@@ -431,12 +485,49 @@ private func runHostComponentSelfTests(h264OutPath: String) -> Int32 {
            (r1 as? HTTPURLResponse)?.statusCode == 200,
            let html = String(data: d1, encoding: .utf8), html.contains("LanDesk Client") {
             indexOK = true
+            pinHiddenOK = !html.contains(HostConfig.shared.pin)
         }
         if let u2 = URL(string: "\(base)/update.sh"),
            let (d2, r2) = try? await URLSession.shared.data(from: u2),
            (r2 as? HTTPURLResponse)?.statusCode == 200,
-           let sh = String(data: d2, encoding: .utf8), sh.contains("xattr -cr /Applications/LanDeskClient.app") {
+           let sh = String(data: d2, encoding: .utf8),
+           sh.contains("xattr -cr /Applications/LanDeskClient.app"),
+           sh.contains("EXPECTED_SHA=") {
             updateScriptOK = true
+        }
+        // Raw TCP test with crafted Host header to verify shell-injection sanitization
+        do {
+            let sock = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            if sock >= 0 {
+                defer { Darwin.close(sock) }
+                var addr = sockaddr_in()
+                addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                addr.sin_family = sa_family_t(AF_INET)
+                addr.sin_port = started.port.bigEndian
+                inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+                let connected = withUnsafePointer(to: &addr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.connect(sock, sa, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+                    }
+                }
+                if connected {
+                    let rawReq = "GET /update.sh HTTP/1.1\r\nHost: evil.com\";id;#\r\nConnection: close\r\n\r\n"
+                    _ = rawReq.withCString { Darwin.send(sock, $0, strlen($0), 0) }
+                    var respData = Data()
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    while true {
+                        let n = Darwin.recv(sock, &buf, buf.count, 0)
+                        if n <= 0 { break }
+                        respData.append(buf, count: n)
+                    }
+                    if let respStr = String(data: respData, encoding: .utf8),
+                       respStr.contains("200 OK"),
+                       !respStr.contains("evil.com"),
+                       !respStr.contains(";id;") {
+                        hostInjectionBlockedOK = true
+                    }
+                }
+            }
         }
         if let u3 = URL(string: "\(base)/LanDeskClient.zip"),
            let (d3, r3) = try? await URLSession.shared.data(from: u3),
@@ -449,9 +540,11 @@ private func runHostComponentSelfTests(h264OutPath: String) -> Int32 {
     _ = httpSem.wait(timeout: .now() + 8.0)
     share.stop()
     assertHost(indexOK, "LanShareServer GET / returns 200 HTML")
-    assertHost(updateScriptOK, "LanShareServer GET /update.sh returns auto-update script")
+    assertHost(pinHiddenOK, "LanShareServer GET / must not leak pairing PIN")
+    assertHost(updateScriptOK, "LanShareServer GET /update.sh returns SHA-256 verified auto-update script")
+    assertHost(hostInjectionBlockedOK, "LanShareServer must sanitize malicious Host header in /update.sh")
     assertHost(zipOK, "LanShareServer GET /LanDeskClient.zip returns valid PK zip")
-    print("PASS: Host LanShareServer HTTP endpoints (/, /update.sh, /LanDeskClient.zip) verified")
+    print("PASS: Host LanShareServer HTTP endpoints & security hardening (no PIN leak, Host sanitization, SHA-256) verified")
 
     return 0
 }

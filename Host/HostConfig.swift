@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 enum VirtualDisplayPreset: String, CaseIterable {
     case auto        = "auto"
@@ -97,29 +98,46 @@ final class HostConfig {
         trustedClientsMap.count
     }
 
+    static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        let ab = Array(a.utf8)
+        let bb = Array(b.utf8)
+        guard ab.count == bb.count else { return false }
+        if ab.isEmpty { return true }
+        return ab.withUnsafeBytes { ap in
+            bb.withUnsafeBytes { bp in
+                timingsafe_bcmp(ap.baseAddress!, bp.baseAddress!, ab.count) == 0
+            }
+        }
+    }
+
+    static func generateSecureHexToken(byteCount: Int = 32) -> String {
+        var bytes = [UInt8](repeating: 0, count: byteCount)
+        if SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes) == errSecSuccess {
+            return bytes.map { String(format: "%02x", $0) }.joined()
+        }
+        return (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "").lowercased()
+    }
+
     func isTrusted(clientId: String, token: String) -> Bool {
         guard !clientId.isEmpty, !token.isEmpty,
               let entry = trustedClientsMap[clientId],
               let expected = entry["token"] else {
             return false
         }
-        return expected == token
+        return Self.constantTimeEquals(expected, token)
     }
 
     @discardableResult
     func addTrustedClient(id: String, name: String) -> String {
-        let token = (UUID().uuidString + UUID().uuidString)
-            .replacingOccurrences(of: "-", with: "")
-            .lowercased()
-            .prefix(32)
+        let token = Self.generateSecureHexToken(byteCount: 32)
         var map = trustedClientsMap
         map[id] = [
             "name": name,
-            "token": String(token),
+            "token": token,
             "addedAt": ISO8601DateFormatter().string(from: Date())
         ]
         trustedClientsMap = map
-        return String(token)
+        return token
     }
 
     func clearTrustedClients() {

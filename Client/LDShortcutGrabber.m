@@ -6,6 +6,7 @@
 }
 @property (nonatomic, assign) CFMachPortRef eventTap;
 @property (nonatomic, assign, readwrite) BOOL grabActive;
+@property (nonatomic, strong) NSMutableSet<NSNumber *> *suppressedKeyUpCodes;
 @end
 
 static CGEventRef GrabEventCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
@@ -33,6 +34,7 @@ static CGEventRef GrabEventCallback(CGEventTapProxy proxy, CGEventType type, CGE
                           ((flags & kCGEventFlagMaskAlternate) != 0) &&
                           ((flags & kCGEventFlagMaskCommand) != 0);
     if (isToggleHotkey) {
+        [grabber.suppressedKeyUpCodes addObject:@(keyCode)];
         dispatch_async(dispatch_get_main_queue(), ^{
             [grabber setGrabEnabled:NO];
         });
@@ -46,6 +48,7 @@ static CGEventRef GrabEventCallback(CGEventTapProxy proxy, CGEventType type, CGE
                        ((flags & kCGEventFlagMaskAlternate) != 0) &&
                        ((flags & kCGEventFlagMaskCommand) != 0);
     if (isHudHotkey) {
+        [grabber.suppressedKeyUpCodes addObject:@(keyCode)];
         if (grabber.onToggleHudHotkey) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (grabber.onToggleHudHotkey) {
@@ -54,6 +57,14 @@ static CGEventRef GrabEventCallback(CGEventTapProxy proxy, CGEventType type, CGE
             });
         }
         return NULL;
+    }
+
+    if (type == kCGEventKeyUp && [grabber.suppressedKeyUpCodes containsObject:@(keyCode)]) {
+        [grabber.suppressedKeyUpCodes removeObject:@(keyCode)];
+        return NULL;
+    }
+    if (type == kCGEventKeyDown) {
+        [grabber.suppressedKeyUpCodes removeObject:@(keyCode)];
     }
 
     if (grabber.onKeyPayload) {
@@ -73,7 +84,13 @@ static CGEventRef GrabEventCallback(CGEventTapProxy proxy, CGEventType type, CGE
         k.keyCode = keyCode;
         k.modifiers = (uint64_t)flags;
         if (type == kCGEventFlagsChanged && grabber.onFlagsSynced) {
-            uint32_t syncedMods = (uint32_t)flags;
+            static const CGEventFlags kModMask = kCGEventFlagMaskAlphaShift |
+                                                 kCGEventFlagMaskShift |
+                                                 kCGEventFlagMaskControl |
+                                                 kCGEventFlagMaskAlternate |
+                                                 kCGEventFlagMaskCommand |
+                                                 kCGEventFlagMaskSecondaryFn;
+            uint32_t syncedMods = (uint32_t)(flags & kModMask);
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (grabber.onFlagsSynced) {
                     grabber.onFlagsSynced(syncedMods);
@@ -87,6 +104,14 @@ static CGEventRef GrabEventCallback(CGEventTapProxy proxy, CGEventType type, CGE
 }
 
 @implementation LDShortcutGrabber
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _suppressedKeyUpCodes = [NSMutableSet set];
+    }
+    return self;
+}
 
 + (BOOL)hasAccessibilityPermissionPrompting:(BOOL)prompt {
     if (!prompt) {
@@ -155,6 +180,7 @@ static CGEventRef GrabEventCallback(CGEventTapProxy proxy, CGEventType type, CGE
 }
 
 - (void)teardownTap {
+    [self.suppressedKeyUpCodes removeAllObjects];
     if (_eventTap) {
         CGEventTapEnable(_eventTap, false);
         if (_runLoopSource) {

@@ -149,8 +149,10 @@
 
         NSUInteger pixelW = hiDPI ? width * 2 : width;
         NSUInteger pixelH = hiDPI ? height * 2 : height;
-        if (pixelW > 3840) pixelW = width;
-        if (pixelH > 2400) pixelH = height;
+        if (pixelW > 3840 || pixelH > 2400) {
+            pixelW = width;
+            pixelH = height;
+        }
 
         // If caller passed raw HiDPI pixel dims (width >= 2000), use logical width/2 x height/2 mode + pixelW x pixelH maxPixels
         NSUInteger logicalW = width;

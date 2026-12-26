@@ -8,6 +8,14 @@
 #import <QuartzCore/QuartzCore.h>
 #import <stdatomic.h>
 
+@interface LDDecodeCallbackBox : NSObject
+@property (nonatomic, weak, nullable) LDVideoView *view;
+@property (nonatomic, assign) uint32_t generation;
+@end
+
+@implementation LDDecodeCallbackBox
+@end
+
 @interface LDVideoView () {
     LDMousePayload _pendingMotion;
 }
@@ -22,12 +30,14 @@
 
 @property (nonatomic, assign) CMVideoFormatDescriptionRef formatDesc;
 @property (nonatomic, assign) VTDecompressionSessionRef decodeSession;
+@property (nonatomic, assign) uint32_t decodeSessionGen;
+@property (nonatomic, assign) void *decodeCallbackRefCon;
 @property (nonatomic, assign) CVImageBufferRef pendingPixelBuffer;
 @property (nonatomic, assign) BOOL presentScheduled;
 @property (nonatomic, assign) int consecutiveDecodeErrors;
 @property (nonatomic, assign) atomic_int frameCounter;
 @property (nonatomic, assign) atomic_uint_fast64_t byteCounter;
-@property (nonatomic, strong) NSTimer *statsTimer;
+@property (nonatomic, strong, nullable) NSTimer *statsTimer;
 @property (nonatomic, assign) NSTimeInterval lastKeyframeRequestAt;
 @property (nonatomic, assign) CFTimeInterval lastMotionSentAt;
 @property (nonatomic, assign) BOOL hasPendingMotion;
@@ -44,8 +54,8 @@
 @property (nonatomic, strong, nullable) NSCursor *activeRemoteCursor;
 @property (nonatomic, assign) BOOL remoteCursorVisible;
 
-- (void)presentDecodedImageBuffer:(CVImageBufferRef)imageBuffer;
-- (void)handleAsyncDecodeError:(OSStatus)status;
+- (void)presentDecodedImageBuffer:(CVImageBufferRef)imageBuffer generation:(uint32_t)gen;
+- (void)handleAsyncDecodeError:(OSStatus)status generation:(uint32_t)gen;
 @end
 
 static void LDBlockBufferFreeData(void *refCon, void *doomedMemoryBlock, size_t sizeInBytes) {
@@ -65,17 +75,20 @@ static void LDDecodeOutputCallback(
     CMTime presentationTimeStamp,
     CMTime presentationDuration
 ) {
-    (void)sourceFrameRefCon;
     (void)infoFlags;
     (void)presentationTimeStamp;
     (void)presentationDuration;
-    LDVideoView *view = (__bridge LDVideoView *)decompressionOutputRefCon;
+    if (sourceFrameRefCon != NULL) {
+        *(BOOL *)sourceFrameRefCon = YES;
+    }
+    LDDecodeCallbackBox *box = (__bridge LDDecodeCallbackBox *)decompressionOutputRefCon;
+    LDVideoView *view = box ? box.view : nil;
     if (!view) return;
     if (status != noErr || !imageBuffer) {
-        [view handleAsyncDecodeError:status];
+        [view handleAsyncDecodeError:status generation:box.generation];
         return;
     }
-    [view presentDecodedImageBuffer:imageBuffer];
+    [view presentDecodedImageBuffer:imageBuffer generation:box.generation];
 }
 
 @implementation LDVideoView
@@ -137,26 +150,58 @@ static void LDDecodeOutputCallback(
         [self addSubview:_dropOverlay];
 
         [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
-
-        __weak typeof(self) weakSelf = self;
-        _statsTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
-            __strong typeof(weakSelf) self = weakSelf;
-            if (!self) return;
-            int fps = atomic_exchange(&self->_frameCounter, 0);
-            uint64_t bytes = atomic_exchange(&self->_byteCounter, 0);
-            double mbps = (double)bytes * 8.0 / 1000000.0;
-            if (self.onStatsUpdated) {
-                self.onStatsUpdated(fps, mbps);
-            }
-        }];
-        _statsTimer.tolerance = 0.2;
+        [self resumeStatsTimer];
     }
     return self;
+}
+
+- (void)pauseStatsTimer {
+    if (self.statsTimer) {
+        [self.statsTimer invalidate];
+        self.statsTimer = nil;
+    }
+    atomic_store(&_frameCounter, 0);
+    atomic_store(&_byteCounter, 0);
+}
+
+- (void)resumeStatsTimer {
+    if (self.statsTimer) return;
+    __weak typeof(self) weakSelf = self;
+    NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
+        (void)t;
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+        int fps = atomic_exchange(&self->_frameCounter, 0);
+        uint64_t bytes = atomic_exchange(&self->_byteCounter, 0);
+        double mbps = (double)bytes * 8.0 / 1000000.0;
+        if (self.onStatsUpdated) {
+            self.onStatsUpdated(fps, mbps);
+        }
+    }];
+    timer.tolerance = 0.2;
+    self.statsTimer = timer;
+}
+
+- (void)teardownDecoder {
+    [self.sessionLifecycleLock lock];
+    VTDecompressionSessionRef oldSess = NULL;
+    void *oldRefCon = NULL;
+    @synchronized(self) {
+        oldSess = self.decodeSession;
+        self.decodeSession = NULL;
+        oldRefCon = self.decodeCallbackRefCon;
+        self.decodeCallbackRefCon = NULL;
+        self.decodeSessionGen += 1;
+        self.consecutiveDecodeErrors = 0;
+    }
+    [self disposeDecodeSession:oldSess callbackRefCon:oldRefCon];
+    [self.sessionLifecycleLock unlock];
 }
 
 - (void)dealloc {
     [self forceUnhideCursor];
     [_statsTimer invalidate];
+    _statsTimer = nil;
     if (_observedWindow) {
         [NSNotificationCenter.defaultCenter removeObserver:self name:NSWindowDidChangeOcclusionStateNotification object:_observedWindow];
         [NSNotificationCenter.defaultCenter removeObserver:self name:NSWindowDidMiniaturizeNotification object:_observedWindow];
@@ -165,7 +210,9 @@ static void LDDecodeOutputCallback(
     }
     VTDecompressionSessionRef oldSess = _decodeSession;
     _decodeSession = NULL;
-    [self disposeDecodeSession:oldSess];
+    void *oldRefCon = _decodeCallbackRefCon;
+    _decodeCallbackRefCon = NULL;
+    [self disposeDecodeSession:oldSess callbackRefCon:oldRefCon];
     @synchronized(self) {
         if (_pendingPixelBuffer) {
             CVPixelBufferRelease(_pendingPixelBuffer);
@@ -279,7 +326,10 @@ static void LDDecodeOutputCallback(
 
     NSNumber *key = @(cursorId);
     NSCursor *cur = self.cursorCache[key];
-    if (!cur && rgbaData.length >= (NSUInteger)width * height * 4 && width > 0 && height > 0) {
+    if (cur) {
+        [self.cursorCacheOrder removeObject:key];
+        [self.cursorCacheOrder addObject:key];
+    } else if (rgbaData.length >= (NSUInteger)width * height * 4 && width > 0 && height > 0) {
         float useScale = (scale >= 0.5f && scale <= 4.0f) ? scale : 1.0f;
         NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
                                                                         pixelsWide:width
@@ -444,11 +494,15 @@ static void LDDecodeOutputCallback(
 
 #pragma mark - Zero-Copy VTDecompressionSession -> NV12 Metal / IOSurface Renderer
 
-- (void)disposeDecodeSession:(nullable VTDecompressionSessionRef)sess {
-    if (!sess) return;
-    VTDecompressionSessionWaitForAsynchronousFrames(sess);
-    VTDecompressionSessionInvalidate(sess);
-    CFRelease(sess);
+- (void)disposeDecodeSession:(nullable VTDecompressionSessionRef)sess callbackRefCon:(nullable void *)refCon {
+    if (sess) {
+        VTDecompressionSessionWaitForAsynchronousFrames(sess);
+        VTDecompressionSessionInvalidate(sess);
+        CFRelease(sess);
+    }
+    if (refCon) {
+        CFRelease(refCon);
+    }
 }
 
 - (void)fallbackToCALayerLocked {
@@ -498,13 +552,19 @@ static void LDDecodeOutputCallback(
     if (!desc) return NO;
 
     VTDecompressionSessionRef oldSess = NULL;
+    void *oldRefCon = NULL;
+    uint32_t newGen = 0;
     BOOL wantMetal = NO;
     @synchronized(self) {
         oldSess = self.decodeSession;
         self.decodeSession = NULL;
+        oldRefCon = self.decodeCallbackRefCon;
+        self.decodeCallbackRefCon = NULL;
+        self.decodeSessionGen += 1;
+        newGen = self.decodeSessionGen;
         wantMetal = self.useMetal;
     }
-    [self disposeDecodeSession:oldSess];
+    [self disposeDecodeSession:oldSess callbackRefCon:oldRefCon];
 
     NSDictionary *decoderSpec = @{
         (__bridge NSString *)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES
@@ -520,9 +580,14 @@ static void LDDecodeOutputCallback(
         destAttrs[(__bridge NSString *)kCVPixelBufferMetalCompatibilityKey] = @YES;
     }
 
+    LDDecodeCallbackBox *box = [[LDDecodeCallbackBox alloc] init];
+    box.view = self;
+    box.generation = newGen;
+    void *newRefCon = (void *)CFBridgingRetain(box);
+
     VTDecompressionOutputCallbackRecord cb = {
         .decompressionOutputCallback = LDDecodeOutputCallback,
-        .decompressionOutputRefCon = (__bridge void *)self
+        .decompressionOutputRefCon = newRefCon
     };
     VTDecompressionSessionRef sess = NULL;
     OSStatus cst = VTDecompressionSessionCreate(
@@ -567,6 +632,7 @@ static void LDDecodeOutputCallback(
         @synchronized(self) {
             self.usingHardwareDecode = hw;
             self.decodeSession = sess;
+            self.decodeCallbackRefCon = newRefCon;
             self.consecutiveDecodeErrors = 0;
             self.activeCodecName = cName;
             nowMetal = self.useMetal;
@@ -582,6 +648,7 @@ static void LDDecodeOutputCallback(
         }
         return YES;
     }
+    CFRelease(newRefCon);
     LDLogError(@"VTDecompressionSessionCreate failed: %d", (int)cst);
     return NO;
 }
@@ -632,6 +699,8 @@ static void LDDecodeOutputCallback(
 
     if (st != noErr || !newDesc) return;
 
+    CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(newDesc);
+
     [self.sessionLifecycleLock lock];
     BOOL canAccept = NO;
     @synchronized(self) {
@@ -653,7 +722,6 @@ static void LDDecodeOutputCallback(
     }
     [self.sessionLifecycleLock unlock];
 
-    CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(newDesc);
     if (dims.width > 0 && dims.height > 0) {
         dispatch_async(dispatch_get_main_queue(), ^{
             self.remoteResolution = CGSizeMake(dims.width, dims.height);
@@ -665,16 +733,20 @@ static void LDDecodeOutputCallback(
     LDLogInfo(@"Invalidating and recreating VTDecompressionSession for recovery");
     [self.sessionLifecycleLock lock];
     VTDecompressionSessionRef oldSess = NULL;
+    void *oldRefCon = NULL;
     CMVideoFormatDescriptionRef fmt = NULL;
     @synchronized(self) {
         oldSess = self.decodeSession;
         self.decodeSession = NULL;
+        oldRefCon = self.decodeCallbackRefCon;
+        self.decodeCallbackRefCon = NULL;
+        self.decodeSessionGen += 1;
         self.consecutiveDecodeErrors = 0;
         if (self.formatDesc) {
             fmt = (CMVideoFormatDescriptionRef)CFRetain(self.formatDesc);
         }
     }
-    [self disposeDecodeSession:oldSess];
+    [self disposeDecodeSession:oldSess callbackRefCon:oldRefCon];
     if (fmt) {
         [self replaceDecodeSessionUnlockedWithFormat:fmt];
         CFRelease(fmt);
@@ -686,9 +758,13 @@ static void LDDecodeOutputCallback(
 - (void)enqueueVideoFrame:(NSData *)frameData isKeyframe:(BOOL)isKeyframe tsMs:(uint32_t)tsMs {
     CMVideoFormatDescriptionRef fmt = NULL;
     VTDecompressionSessionRef sess = NULL;
+    uint32_t sessGen = 0;
+    BOOL asyncDecode = NO;
     @synchronized(self) {
         if (self.formatDesc) fmt = (CMVideoFormatDescriptionRef)CFRetain(self.formatDesc);
         if (self.decodeSession) sess = (VTDecompressionSessionRef)CFRetain(self.decodeSession);
+        sessGen = self.decodeSessionGen;
+        asyncDecode = self.useMetal;
     }
 
     if (!fmt || !sess || !frameData.length) {
@@ -751,16 +827,28 @@ static void LDDecodeOutputCallback(
         return;
     }
 
-    VTDecodeFrameFlags decFlags = self.useMetal ? kVTDecodeFrame_EnableAsynchronousDecompression : 0;
-    OSStatus decStatus = VTDecompressionSessionDecodeFrame(sess, sampleBuf, decFlags, NULL, NULL);
+    VTDecodeFrameFlags decFlags = asyncDecode ? kVTDecodeFrame_EnableAsynchronousDecompression : 0;
+    BOOL syncCallbackRan = NO;
+    void *sourceRefCon = asyncDecode ? NULL : (void *)&syncCallbackRan;
+    OSStatus decStatus = VTDecompressionSessionDecodeFrame(sess, sampleBuf, decFlags, sourceRefCon, NULL);
     CFRelease(sampleBuf);
     CFRelease(sess);
 
     if (decStatus != noErr) {
+        if (syncCallbackRan) {
+            return;
+        }
         int streak = 0;
+        BOOL sameSession = NO;
         @synchronized(self) {
-            self.consecutiveDecodeErrors += 1;
-            streak = self.consecutiveDecodeErrors;
+            if (self.decodeSessionGen == sessGen) {
+                sameSession = YES;
+                self.consecutiveDecodeErrors += 1;
+                streak = self.consecutiveDecodeErrors;
+            }
+        }
+        if (!sameSession) {
+            return;
         }
         LDLogError(@"VTDecompressionSessionDecodeFrame error=%d streak=%d key=%d len=%lu",
                    (int)decStatus, streak, isKeyframe, (unsigned long)frameData.length);
@@ -775,11 +863,18 @@ static void LDDecodeOutputCallback(
     atomic_fetch_add(&self->_byteCounter, (uint64_t)frameData.length);
 }
 
-- (void)handleAsyncDecodeError:(OSStatus)status {
+- (void)handleAsyncDecodeError:(OSStatus)status generation:(uint32_t)gen {
     int streak = 0;
+    BOOL sameSession = NO;
     @synchronized(self) {
-        self.consecutiveDecodeErrors += 1;
-        streak = self.consecutiveDecodeErrors;
+        if (self.decodeSessionGen == gen) {
+            sameSession = YES;
+            self.consecutiveDecodeErrors += 1;
+            streak = self.consecutiveDecodeErrors;
+        }
+    }
+    if (!sameSession) {
+        return;
     }
     LDLogError(@"VTDecompression async output error=%d streak=%d", (int)status, streak);
     if (status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr || streak >= 3) {
@@ -792,8 +887,11 @@ static void LDDecodeOutputCallback(
     }
 }
 
-- (void)presentDecodedImageBuffer:(CVImageBufferRef)imageBuffer {
+- (void)presentDecodedImageBuffer:(CVImageBufferRef)imageBuffer generation:(uint32_t)gen {
     @synchronized(self) {
+        if (self.decodeSessionGen != gen) {
+            return;
+        }
         self.consecutiveDecodeErrors = 0;
     }
     atomic_fetch_add(&self->_frameCounter, 1);
@@ -1044,6 +1142,7 @@ static uint32_t ld_map_momentum_phase(NSEventPhase phase) {
     if (self.window.isKeyWindow) {
         NSEventModifierFlags needed = NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagCommand;
         if (event.keyCode == 4 && (event.modifierFlags & needed) == needed) {
+            [self.releasedCmdKeyCodes addObject:@(event.keyCode)];
             if (self.onToggleHud) {
                 self.onToggleHud();
             }

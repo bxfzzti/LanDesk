@@ -128,12 +128,44 @@ final class HostServer: @unchecked Sendable {
     var onApprovalRequest: ((String, String, @escaping (ApprovalDecision) -> Void) -> Void)?
     var onApprovalDismissed: ((String) -> Void)?
 
-    // Telemetry counters
     private var sentFrames = 0
     private var sentTiles = 0
+    private var sentAudioFrames = 0
     private var sentBytes = 0
     private var recvInputEvents = 0
     private var statsTimer: DispatchSourceTimer?
+    private var consecutivePinFailures = 0
+    private var pinLockoutUntilNs: UInt64 = 0
+    private var stoppedByUser = false
+    private var listenerRestartScheduled = false
+    private let networkQueueKey = DispatchSpecificKey<UInt8>()
+    private lazy var _markNetworkQueueOnce: Void = {
+        networkQueue.setSpecific(key: networkQueueKey, value: 1)
+    }()
+
+    private func runOnNetworkQueueSync<T>(_ work: () -> T) -> T {
+        _ = _markNetworkQueueOnce
+        if DispatchQueue.getSpecific(key: networkQueueKey) != nil {
+            return work()
+        }
+        return networkQueue.sync(execute: work)
+    }
+
+    private static func remoteIPString(for conn: NWConnection) -> String? {
+        let extract: (NWEndpoint) -> String? = { ep in
+            guard case .hostPort(let host, _) = ep else { return nil }
+            switch host {
+            case .ipv4(let v4): return "\(v4)"
+            case .ipv6(let v6): return "\(v6)"
+            case .name(let name, _): return name
+            @unknown default: return nil
+            }
+        }
+        if let ep = conn.currentPath?.remoteEndpoint, let ip = extract(ep) {
+            return ip
+        }
+        return extract(conn.endpoint)
+    }
 
     init(selfTestMode: Bool = false, overridePort: UInt16? = nil, overridePin: String? = nil) {
         self.selfTestMode = selfTestMode
@@ -220,7 +252,11 @@ final class HostServer: @unchecked Sendable {
 
     private func setupCallbacks() {
         capture.onAudioSilence = { [weak self] in
-            self?.audioEncoder.reset()
+            self?.audioEncoder.flushForSilence()
+        }
+        clipboard.shouldPoll = { [weak self] in
+            guard let self = self, let sess = self.activeSession else { return false }
+            return sess.authenticated
         }
         udpSocket.onHandshakeActivated = { [weak self] in
             guard let self = self else { return }
@@ -243,10 +279,10 @@ final class HostServer: @unchecked Sendable {
             guard let self = self else { return }
             self.udpStateLock.lock()
             let wasActive = self.udpTransportActive
-            self.udpTransportActive = false
             self.udpStateLock.unlock()
             if wasActive {
                 HostLog.info("UDP transport lost; falling back to TCP")
+                self.resetUdpSession()
                 self.networkQueue.async { [weak self] in
                     guard let self = self, let sess = self.activeSession, sess.authenticated else { return }
                     self.sendTransportModeControl(sess: sess, mode: "tcp")
@@ -385,13 +421,22 @@ final class HostServer: @unchecked Sendable {
         audioEncoder.onEncodedFrame = { [weak self] aacData, seq, tsMs in
             guard let self = self, let sess = self.activeSession, sess.authenticated else { return }
             if self.isUdpTransportActive() {
-                self.udpSocket.sendAudioAAC(seq: seq, aacData: aacData, tsMs: tsMs) { ok in
-                    if !ok {
+                self.udpSocket.sendAudioAAC(seq: seq, aacData: aacData, tsMs: tsMs) { [weak self] ok in
+                    if ok {
+                        self?.networkQueue.async {
+                            self?.sentAudioFrames += 1
+                            self?.sentBytes += aacData.count
+                        }
+                    } else {
                         var pkt = Data(capacity: 2 + aacData.count)
                         var seqBE = seq.bigEndian
                         pkt.append(Data(bytes: &seqBE, count: 2))
                         pkt.append(aacData)
                         sess.send(type: UInt8(LDMsgAudioAAC.rawValue), flags: 0, payload: pkt, tsMs: tsMs, isVideoDelta: false)
+                        self?.networkQueue.async {
+                            self?.sentAudioFrames += 1
+                            self?.sentBytes += aacData.count
+                        }
                     }
                 }
             } else {
@@ -400,6 +445,10 @@ final class HostServer: @unchecked Sendable {
                 pkt.append(Data(bytes: &seqBE, count: 2))
                 pkt.append(aacData)
                 sess.send(type: UInt8(LDMsgAudioAAC.rawValue), flags: 0, payload: pkt, tsMs: tsMs, isVideoDelta: false)
+                self.networkQueue.async { [weak self] in
+                    self?.sentAudioFrames += 1
+                    self?.sentBytes += aacData.count
+                }
             }
         }
         capture.onAudioPCM = { [weak self] pcm, tsMs in
@@ -466,12 +515,22 @@ final class HostServer: @unchecked Sendable {
         }
         fileReceiver.onTransferFinished = { [weak self] name, url in
             guard let self = self else { return }
-            self.status.lastTransferMessage = "已接收：\(name) → 下载/LanDesk Transfers"
+            self.networkQueue.async {
+                self.status.lastTransferMessage = "已接收：\(name) → 下载/LanDesk Transfers"
+            }
         }
     }
 
     func start() throws {
         stop()
+        runOnNetworkQueueSync {
+            self.stoppedByUser = false
+            self.listenerRestartScheduled = false
+        }
+        try startListenerLocked()
+    }
+
+    private func startListenerLocked() throws {
         let portVal = overridePort ?? config.port
         let tcpOpts = NWProtocolTCP.Options()
         tcpOpts.noDelay = true
@@ -524,6 +583,21 @@ final class HostServer: @unchecked Sendable {
             case .failed(let err):
                 HostLog.error("LanDesk listener failed: \(err.localizedDescription)")
                 self.status.listening = false
+                if !self.selfTestMode && !self.stoppedByUser && !self.listenerRestartScheduled {
+                    self.listenerRestartScheduled = true
+                    self.listener?.cancel()
+                    self.listener = nil
+                    self.networkQueue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                        guard let self = self, !self.stoppedByUser else { return }
+                        self.listenerRestartScheduled = false
+                        do {
+                            try self.startListenerLocked()
+                            HostLog.info("LanDesk listener auto-restarted after failure")
+                        } catch {
+                            HostLog.error("LanDesk listener auto-restart failed: \(error.localizedDescription)")
+                        }
+                    }
+                }
             case .cancelled:
                 self.status.listening = false
             default:
@@ -549,10 +623,12 @@ final class HostServer: @unchecked Sendable {
             guard let self = self else { return }
             let fps = self.sentFrames
             let tiles = self.sentTiles
+            let aud = self.sentAudioFrames
             let mbps = (Double(self.sentBytes) * 8.0) / 1_000_000.0
             let inEv = self.recvInputEvents
             self.sentFrames = 0
             self.sentTiles = 0
+            self.sentAudioFrames = 0
             self.sentBytes = 0
             if !self.selfTestMode {
                 self.recvInputEvents = 0
@@ -566,7 +642,7 @@ final class HostServer: @unchecked Sendable {
                     self.heartbeatTicks &+= 1
                     if self.heartbeatTicks % 10 == 0 {
                         let transport = self.isUdpTransportActive() ? "udp" : "tcp"
-                        HostLog.info("heartbeat fps=\(fps) tile=\(tiles) mbps=\(self.status.activeMbps) inEv=\(inEv) codec=\(self.activeVideoCodec.rawValue) transport=\(transport) vd=\(self.status.virtualDisplayActive) locked=\(self.lastReportedScreenLocked ?? false) secureInput=\(self.cachedSecureInput)")
+                        HostLog.info("heartbeat fps=\(fps) tile=\(tiles) aud=\(aud) mbps=\(self.status.activeMbps) inEv=\(inEv) codec=\(self.activeVideoCodec.rawValue) transport=\(transport) vd=\(self.status.virtualDisplayActive) locked=\(self.lastReportedScreenLocked ?? false) secureInput=\(self.cachedSecureInput)")
                     }
                 }
             } else {
@@ -577,38 +653,46 @@ final class HostServer: @unchecked Sendable {
             }
         }
         t.resume()
+        statsTimer?.cancel()
         statsTimer = t
     }
 
     func stop() {
-        statsTimer?.cancel()
-        statsTimer = nil
-        clipboard.stop()
-        listener?.cancel()
-        listener = nil
-        udpSocket.stop()
-        actualUdpPort = 0
-        resetUdpSession()
-        inputQueue.async { [weak self] in
-            self?.injector.resetState()
-            self?.lastUdpMouseSeq = 0
-            self?.hasLastUdpMouseSeq = false
-            self?.lastUdpKeySeq = 0
-            self?.hasLastUdpKeySeq = false
+        runOnNetworkQueueSync {
+            self.stoppedByUser = true
+            self.listenerRestartScheduled = false
+            self.statsTimer?.cancel()
+            self.statsTimer = nil
+            self.clipboard.stop()
+            self.listener?.cancel()
+            self.listener = nil
+            self.udpSocket.stop()
+            self.udpStateLock.lock()
+            self.actualUdpPort = 0
+            self.udpStateLock.unlock()
+            self.resetUdpSession()
+            self.inputQueue.async { [weak self] in
+                self?.injector.resetState()
+                self?.lastUdpMouseSeq = 0
+                self?.hasLastUdpMouseSeq = false
+                self?.lastUdpKeySeq = 0
+                self?.hasLastUdpKeySeq = false
+            }
+            let pending = Array(self.pendingSessions.values)
+            self.pendingSessions.removeAll()
+            for p in pending {
+                p.close(reason: "host_stop")
+            }
+            let files = Array(self.fileSessions.values)
+            self.fileSessions.removeAll()
+            for f in files {
+                f.close(reason: "host_stop")
+            }
+            self.disconnectActiveClient()
+            self.virtualDisplay.disable()
+            self.status.virtualDisplayActive = false
+            self.status.listening = false
         }
-        let pending = Array(pendingSessions.values)
-        pendingSessions.removeAll()
-        for p in pending {
-            p.close(reason: "host_stop")
-        }
-        let files = Array(fileSessions.values)
-        fileSessions.removeAll()
-        for f in files {
-            f.close(reason: "host_stop")
-        }
-        disconnectActiveClient()
-        virtualDisplay.disable()
-        status.virtualDisplayActive = false
     }
 
     func reconfigureMedia(reason: String = "manual") {
@@ -654,8 +738,14 @@ final class HostServer: @unchecked Sendable {
     }
 
     private func acceptConnection(_ conn: NWConnection) {
+        if pendingSessions.count >= 12 {
+            HostLog.error("Rejecting incoming connection: too many pending sessions (\(pendingSessions.count))")
+            conn.cancel()
+            return
+        }
         let sess = ClientSession(connection: conn, queue: networkQueue)
-        pendingSessions[ObjectIdentifier(sess)] = sess
+        let sessKey = ObjectIdentifier(sess)
+        pendingSessions[sessKey] = sess
         sess.onNeedKeyframe = { [weak self] in
             guard let self = self else { return }
             self.capture.requestImmediateFrame()
@@ -678,6 +768,12 @@ final class HostServer: @unchecked Sendable {
             }
         }
         sess.start()
+        networkQueue.asyncAfter(deadline: .now() + 15.0) { [weak self, weak sess] in
+            guard let self = self, let sess = sess else { return }
+            if self.pendingSessions[sessKey] === sess && !sess.authenticated && !sess.awaitingApproval {
+                sess.close(reason: "auth_timeout")
+            }
+        }
     }
 
     private func acquireSleepAssertion() {
@@ -865,9 +961,10 @@ final class HostServer: @unchecked Sendable {
         case LDMsgHello:
             handleHello(sess: sess, payload: payload)
         case LDMsgPing:
+            guard sess.authenticated, payload.count <= 64 else { return }
             sess.send(type: UInt8(LDMsgPong.rawValue), flags: 0, payload: payload, tsMs: header.timestampMs, isVideoDelta: false)
         case LDMsgMouseEvent:
-            guard sess.authenticated else { return }
+            guard sess.role == .control else { return }
             recvInputEvents += 1
             guard !selfTestMode else { return }
             capture.noteUserInput()
@@ -888,7 +985,7 @@ final class HostServer: @unchecked Sendable {
                 }
             }
         case LDMsgKeyEvent:
-            guard sess.authenticated else { return }
+            guard sess.role == .control else { return }
             recvInputEvents += 1
             guard !selfTestMode else { return }
             capture.noteUserInput()
@@ -906,7 +1003,7 @@ final class HostServer: @unchecked Sendable {
                 }
             }
         case LDMsgClipboard:
-            guard sess.authenticated, payload.count >= 2 else { return }
+            guard sess.role == .control, payload.count >= 2 else { return }
             let kind = payload[0]
             let content = payload.subdata(in: 1..<payload.count)
             if selfTestMode {
@@ -916,10 +1013,10 @@ final class HostServer: @unchecked Sendable {
                 clipboard.applyRemote(kind: kind, content: content)
             }
         case LDMsgControl:
-            guard sess.authenticated else { return }
+            guard sess.role == .control else { return }
             handleControl(sess: sess, jsonData: payload)
         case LDMsgFileBegin:
-            guard sess.authenticated else { return }
+            guard sess.role == .control || sess.role == .file else { return }
             let res = fileReceiver.handleBegin(payload)
             if !res.ok {
                 let ack: [String: Any] = ["id": res.id, "phase": "begin", "ok": false, "error": res.error ?? "失败"]
@@ -928,10 +1025,10 @@ final class HostServer: @unchecked Sendable {
                 }
             }
         case LDMsgFileChunk:
-            guard sess.authenticated else { return }
+            guard sess.role == .control || sess.role == .file else { return }
             fileReceiver.handleChunk(payload)
         case LDMsgFileEnd:
-            guard sess.authenticated else { return }
+            guard sess.role == .control || sess.role == .file else { return }
             fileReceiver.handleEnd(payload) { ackObj in
                 if let d = try? JSONSerialization.data(withJSONObject: ackObj) {
                     sess.send(type: UInt8(LDMsgFileAck.rawValue), flags: 0, payload: d, tsMs: 0, isVideoDelta: false)
@@ -943,12 +1040,19 @@ final class HostServer: @unchecked Sendable {
     }
 
     private func handleHello(sess: ClientSession, payload: Data) {
+        // Strict single-Hello per TCP connection prevents pipelined PIN brute-forcing
+        if sess.helloReceived || sess.authenticated {
+            sess.close(reason: "duplicate_hello")
+            return
+        }
+        sess.helloReceived = true
+
         let obj = (try? JSONSerialization.jsonObject(with: payload) as? [String: Any]) ?? [:]
         if let role = obj["role"] as? String, role == "file" {
             let tok = obj["fileToken"] as? String ?? ""
             pendingSessions.removeValue(forKey: ObjectIdentifier(sess))
-            if !tok.isEmpty && tok == activeFileToken && activeSession != nil {
-                sess.authenticated = true
+            if !tok.isEmpty && !activeFileToken.isEmpty && HostConfig.constantTimeEquals(tok, activeFileToken) && activeSession != nil {
+                sess.role = .file
                 fileSessions[ObjectIdentifier(sess)] = sess
                 sess.onClose = { [weak self, weak sess] in
                     guard let self = self, let sess = sess else { return }
@@ -970,6 +1074,16 @@ final class HostServer: @unchecked Sendable {
             return
         }
 
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if !selfTestMode && pinLockoutUntilNs > nowNs {
+            let remainSec = max(1, Int((pinLockoutUntilNs - nowNs + 999_999_999) / 1_000_000_000))
+            sendWelcome(sess: sess, ok: false, error: "配对码错误次数过多，请 \(remainSec) 秒后重试", screenW: 0, screenH: 0, scale: 1.0)
+            networkQueue.asyncAfter(deadline: .now() + 0.2) {
+                sess.close(reason: "pin_rate_limited")
+            }
+            return
+        }
+
         let clientPin = obj["pin"] as? String ?? ""
         let clientName = obj["clientName"] as? String ?? "远程 Mac"
         let clientId = obj["clientId"] as? String ?? ""
@@ -979,24 +1093,30 @@ final class HostServer: @unchecked Sendable {
 
         if !clientId.isEmpty && !trustToken.isEmpty {
             let trusted = selfTestMode
-                ? (selfTestTrustTokens[clientId] == trustToken)
+                ? (selfTestTrustTokens[clientId].map { HostConfig.constantTimeEquals($0, trustToken) } ?? false)
                 : config.isTrusted(clientId: clientId, token: trustToken)
             if trusted {
+                consecutivePinFailures = 0
+                pinLockoutUntilNs = 0
                 completeAuthentication(sess: sess, clientName: clientName, helloObj: obj, issuedTrustToken: nil)
                 return
             }
         }
 
         if !selfTestMode && !config.requirePin {
+            consecutivePinFailures = 0
+            pinLockoutUntilNs = 0
             completeAuthentication(sess: sess, clientName: clientName, helloObj: obj, issuedTrustToken: nil)
             return
         }
 
-        if clientPin == expectedPin {
+        if HostConfig.constantTimeEquals(clientPin, expectedPin) {
+            consecutivePinFailures = 0
+            pinLockoutUntilNs = 0
             var newToken: String? = nil
             if trustThisDevice && !clientId.isEmpty {
                 if selfTestMode {
-                    let tok = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+                    let tok = HostConfig.generateSecureHexToken(byteCount: 32)
                     selfTestTrustTokens[clientId] = tok
                     newToken = tok
                 } else {
@@ -1010,6 +1130,7 @@ final class HostServer: @unchecked Sendable {
         if !selfTestMode && config.allowApprovalPrompt && clientPin.isEmpty, let approvalHandler = onApprovalRequest {
             let sessKey = ObjectIdentifier(sess)
             let pendingId = clientId.isEmpty ? UUID().uuidString : clientId
+            sess.awaitingApproval = true
             sess.onClose = { [weak self, weak sess] in
                 guard let self = self else { return }
                 self.pendingSessions.removeValue(forKey: sessKey)
@@ -1018,6 +1139,12 @@ final class HostServer: @unchecked Sendable {
                 }
                 if let s = sess, self.activeSession === s {
                     self.cleanupSession()
+                }
+            }
+            networkQueue.asyncAfter(deadline: .now() + 36.0) { [weak self, weak sess] in
+                guard let self = self, let sess = sess else { return }
+                if self.pendingSessions[sessKey] === sess && !sess.authenticated {
+                    sess.close(reason: "approval_timeout")
                 }
             }
             sendWelcome(
@@ -1052,6 +1179,13 @@ final class HostServer: @unchecked Sendable {
             return
         }
 
+        if !selfTestMode {
+            consecutivePinFailures += 1
+            if consecutivePinFailures >= 5 {
+                pinLockoutUntilNs = DispatchTime.now().uptimeNanoseconds + 30_000_000_000
+                HostLog.error("PIN brute-force lockout triggered for 30s (failures=\(consecutivePinFailures))")
+            }
+        }
         sendWelcome(sess: sess, ok: false, error: "配对码错误，请核对被控端菜单栏上的 6 位数字", screenW: 0, screenH: 0, scale: 1.0)
         networkQueue.asyncAfter(deadline: .now() + 0.2) {
             sess.close(reason: "auth_rejected")
@@ -1109,9 +1243,21 @@ final class HostServer: @unchecked Sendable {
         if let prev = activeSession, prev !== sess {
             prev.close(reason: "replaced_by_new_session")
         }
-        sess.authenticated = true
+        // Close any orphaned secondary file lanes from a previous session
+        let staleFiles = Array(fileSessions.values)
+        fileSessions.removeAll()
+        for f in staleFiles {
+            f.close(reason: "replaced_by_new_session")
+        }
+        fileReceiver.cancelAll()
+
+        sess.role = .control
+        sess.awaitingApproval = false
         activeSession = sess
         status.clientName = clientName
+        if !selfTestMode {
+            clipboard.resetForNewSession()
+        }
 
         resetUdpSession()
         inputQueue.async { [weak self] in
@@ -1130,18 +1276,15 @@ final class HostServer: @unchecked Sendable {
         setHasFirstKeyframe(false)
         audioEncoder.reset()
         dirtyTileEncoder.cancelPending()
-        if cursorPlaneActive && !selfTestMode {
-            cursorTracker.start()
-        } else {
-            cursorTracker.stop()
-        }
+        cursorTracker.stop()
         if (helloObj["fileDataLaneCapable"] as? Bool) ?? false {
-            activeFileToken = (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "").lowercased()
+            activeFileToken = HostConfig.generateSecureHexToken(byteCount: 32)
         } else {
             activeFileToken = ""
         }
 
         let udpCapable = (helloObj["udpCapable"] as? Bool) ?? false
+        let expectedPeerIP = Self.remoteIPString(for: sess.connection)
         udpStateLock.lock()
         let uPort = actualUdpPort
         if udpCapable && uPort > 0 {
@@ -1157,7 +1300,7 @@ final class HostServer: @unchecked Sendable {
             if secStatus == errSecSuccess {
                 udpSessionId = sid
                 udpKey = keyBytes
-                udpSocket.configureSession(sessionId: sid, key: keyBytes)
+                udpSocket.configureSession(sessionId: sid, key: keyBytes, expectedPeerIP: expectedPeerIP)
             }
         }
         udpStateLock.unlock()
@@ -1198,6 +1341,13 @@ final class HostServer: @unchecked Sendable {
         let (selDispID, cw, ch, cScale, cPhysW, cPhysH, userMaxW) = networkQueue.sync {
             (self.selectedDisplayID, self.preferredClientPixelWidth, self.preferredClientPixelHeight, self.preferredClientScaleFactor, self.preferredClientPhysWidthMm, self.preferredClientPhysHeightMm, self.explicitUserMaxWidth)
         }
+        // Enumerate physical displays BEFORE enabling virtual display mirroring (mirrored slave displays
+        // are omitted by SCShareableContent once mirrored onto the virtual display).
+        let physicalDisplays = await ScreenCaptureManager.listPhysicalDisplays(excluding: virtualDisplay.activeDisplayID)
+        let displayPayload: [[Any]] = physicalDisplays.map { d in
+            [UInt32(d.id), d.name, d.width, d.height, d.isMain]
+        }
+
         var targetID = selDispID != 0 ? selDispID : CGMainDisplayID()
         if config.virtualDisplayEnabled {
             let preset = config.virtualDisplayPreset
@@ -1234,11 +1384,6 @@ final class HostServer: @unchecked Sendable {
             networkQueue.async { [weak self] in self?.status.virtualDisplayActive = false }
         }
 
-        let physicalDisplays = await ScreenCaptureManager.listPhysicalDisplays(excluding: virtualDisplay.activeDisplayID)
-        let displayPayload: [[Any]] = physicalDisplays.map { d in
-            [UInt32(d.id), d.name, d.width, d.height, d.isMain]
-        }
-
         guard shouldContinuePipeline(for: sess, generation: generation) else { return }
 
         do {
@@ -1270,6 +1415,12 @@ final class HostServer: @unchecked Sendable {
                 )
             }
             setPipelineReady(true)
+            if cursorPlaneActive && !selfTestMode {
+                cursorTracker.start()
+                cursorTracker.resetClientCache()
+            } else {
+                cursorTracker.stop()
+            }
             capture.requestImmediateFrame()
             encoder.forceKeyframe(reencodeLastFrame: false)
             let mm = CGDisplayScreenSize(capture.activeDisplayID)
@@ -1312,13 +1463,27 @@ final class HostServer: @unchecked Sendable {
         activeDisplayId: UInt32 = 0,
         trustToken: String? = nil
     ) {
+        if !ok {
+            var failObj: [String: Any] = ["ok": false]
+            if pendingApproval {
+                failObj["pendingApproval"] = true
+            }
+            if let error = error {
+                failObj["error"] = error
+            }
+            if let data = try? JSONSerialization.data(withJSONObject: failObj) {
+                sess.send(type: UInt8(LDMsgWelcome.rawValue), flags: 0, payload: data, tsMs: 0, isVideoDelta: false)
+            }
+            return
+        }
+
         let lockSt = selfTestMode ? (locked: false, secureInput: false) : Self.currentSessionLockState(cachedSecureInput: cachedSecureInput)
         if !selfTestMode {
             lastReportedScreenLocked = lockSt.locked
             lastReportedSecureInput = lockSt.secureInput
         }
         var obj: [String: Any] = [
-            "ok": ok,
+            "ok": true,
             "hostName": cachedHostName,
             "screenWidth": screenW,
             "screenHeight": screenH,
@@ -1344,9 +1509,6 @@ final class HostServer: @unchecked Sendable {
         if !activeFileToken.isEmpty {
             obj["fileToken"] = activeFileToken
         }
-        if pendingApproval {
-            obj["pendingApproval"] = true
-        }
         if activeDisplayId != 0 {
             obj["activeDisplayId"] = activeDisplayId
         }
@@ -1364,17 +1526,15 @@ final class HostServer: @unchecked Sendable {
         if let trustToken = trustToken, !trustToken.isEmpty {
             obj["trustToken"] = trustToken
         }
-        if ok {
-            udpStateLock.lock()
-            let uPort = actualUdpPort
-            let sid = udpSessionId
-            let key = udpKey
-            udpStateLock.unlock()
-            if uPort > 0 && sid != 0 && key.count == Int(LD_UDP_KEY_SIZE) {
-                obj["udpPort"] = Int(uPort)
-                obj["udpSessionId"] = sid
-                obj["udpKey"] = key.base64EncodedString()
-            }
+        udpStateLock.lock()
+        let uPort = actualUdpPort
+        let sid = udpSessionId
+        let key = udpKey
+        udpStateLock.unlock()
+        if uPort > 0 && sid != 0 && key.count == Int(LD_UDP_KEY_SIZE) {
+            obj["udpPort"] = Int(uPort)
+            obj["udpSessionId"] = sid
+            obj["udpKey"] = key.base64EncodedString()
         }
         if let error = error {
             obj["error"] = error
@@ -1472,10 +1632,7 @@ final class HostServer: @unchecked Sendable {
             }
         case "setVideoTransport":
             if let mode = obj["mode"] as? String, mode == "tcp" {
-                udpStateLock.lock()
-                udpTransportActive = false
-                udpStateLock.unlock()
-                udpSocket.clearSession()
+                resetUdpSession()
                 sendTransportModeControl(sess: sess, mode: "tcp")
                 if !selfTestMode {
                     capture.requestImmediateFrame()
@@ -1575,9 +1732,20 @@ final class HostServer: @unchecked Sendable {
     // MARK: - Framed TCP Session
 
     private final class ClientSession {
+        enum Role {
+            case unauthenticated
+            case control
+            case file
+        }
+
+        private static let maxPreAuthPayload = 16 * 1024
+
         let connection: NWConnection
         let queue: DispatchQueue
-        var authenticated = false
+        var role: Role = .unauthenticated
+        var authenticated: Bool { role != .unauthenticated }
+        var helloReceived = false
+        var awaitingApproval = false
         var onPacket: ((LDFrameHeader, Data) -> Void)?
         var onClose: (() -> Void)?
         var onNeedKeyframe: (() -> Void)?
@@ -1712,7 +1880,7 @@ final class HostServer: @unchecked Sendable {
 
         private func drainPackets() {
             let hdrLen = Int(LD_HEADER_SIZE)
-            while recvBuffer.count - recvOffset >= hdrLen {
+            while !closed && recvBuffer.count - recvOffset >= hdrLen {
                 var hdr = LDFrameHeader()
                 let valid = recvBuffer.withUnsafeBytes { raw -> Bool in
                     guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
@@ -1720,6 +1888,10 @@ final class HostServer: @unchecked Sendable {
                 }
                 if !valid {
                     close(reason: "invalid_frame_header")
+                    return
+                }
+                if !authenticated && Int(hdr.length) > Self.maxPreAuthPayload {
+                    close(reason: "preauth_payload_too_large")
                     return
                 }
                 let totalLen = hdrLen + Int(hdr.length)
@@ -1733,7 +1905,8 @@ final class HostServer: @unchecked Sendable {
                 onPacket?(hdr, payload)
             }
             if recvOffset == recvBuffer.count {
-                recvBuffer.removeAll(keepingCapacity: true)
+                let keepCap = recvBuffer.count <= 1_048_576
+                recvBuffer.removeAll(keepingCapacity: keepCap)
                 recvOffset = 0
             } else if recvOffset >= 65536 {
                 recvBuffer.removeSubrange(0..<recvOffset)

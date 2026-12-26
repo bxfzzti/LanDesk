@@ -23,6 +23,12 @@
 - (void)enqueueVideoFramePayload:(NSData *)payload isKeyframe:(BOOL)isKey timestampMs:(uint32_t)ts;
 @end
 
+@interface LDAudioPlayer (TestInspection)
+@property (nonatomic, strong, readonly) dispatch_queue_t audioQueue;
+@property (nonatomic, assign, readonly) uint16_t lastAacSeq;
+@property (nonatomic, assign, readonly) BOOL hasLastAacSeq;
+@end
+
 static void assertTrue(BOOL cond, const char *msg) {
     if (!cond) {
         fprintf(stderr, "FAIL: %s\n", msg);
@@ -494,7 +500,42 @@ static void testAudioPlayerConcurrency(void) {
 
     [player stop];
     dispatch_group_wait(grp, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
-    printf("PASS: AudioPlayer concurrency, teardown safety & AAC-ELD decode (%uB -> 512 Float32 frames) verified\n",
+
+    // Verify AAC seq resync on identical cookie & unmute + dealloc deadlock safety on a clean player
+    LDAudioPlayer *seqPlayer = [[LDAudioPlayer alloc] init];
+    [seqPlayer start];
+    [seqPlayer configureAACELDWithMagicCookie:cookie];
+    [seqPlayer enqueueAACELDFrame:aacData sequence:100];
+    dispatch_sync(seqPlayer.audioQueue, ^{});
+    assertTrue(seqPlayer.hasLastAacSeq && seqPlayer.lastAacSeq == 100, "LDAudioPlayer tracks initial seq=100");
+    // Re-applying identical magic cookie must clear hasLastAacSeq so seq=1 after host reset is accepted
+    [seqPlayer configureAACELDWithMagicCookie:cookie];
+    [seqPlayer enqueueAACELDFrame:aacData sequence:1];
+    dispatch_sync(seqPlayer.audioQueue, ^{});
+    assertTrue(seqPlayer.hasLastAacSeq && seqPlayer.lastAacSeq == 1, "identical magic cookie must resync seq to 1 instead of dropping forever");
+    // Toggling mute must also resync seq
+    [seqPlayer enqueueAACELDFrame:aacData sequence:200];
+    dispatch_sync(seqPlayer.audioQueue, ^{});
+    assertTrue(seqPlayer.lastAacSeq == 200, "LDAudioPlayer tracks seq=200");
+    seqPlayer.muted = YES;
+    seqPlayer.muted = NO;
+    [seqPlayer enqueueAACELDFrame:aacData sequence:2];
+    dispatch_sync(seqPlayer.audioQueue, ^{});
+    assertTrue(seqPlayer.hasLastAacSeq && seqPlayer.lastAacSeq == 2, "unmute must clear hasLastAacSeq and accept seq=2");
+    [seqPlayer stop];
+
+    // Drop-on-dealloc while async audioQueue work is queued must not self-deadlock
+    @autoreleasepool {
+        LDAudioPlayer *ephemeral = [[LDAudioPlayer alloc] init];
+        [ephemeral start];
+        [ephemeral configureAACELDWithMagicCookie:cookie];
+        for (int i = 0; i < 8; i++) {
+            [ephemeral enqueueAACELDFrame:aacData sequence:(uint16_t)(i + 1)];
+        }
+        ephemeral = nil;
+    }
+
+    printf("PASS: AudioPlayer concurrency, silence/unmute seq resync, dealloc safety & AAC-ELD decode (%uB -> 512 Float32 frames) verified\n",
            (unsigned)outDesc.mDataByteSize);
 }
 
@@ -832,7 +873,70 @@ static void testUDPCryptoAndFECRecovery(void) {
     [asmblr noteExternalKeyframeDelivered];
     assertTrue(![asmblr hasActiveRecoveryWork], "external keyframe clears active recovery work");
 
-    printf("PASS: UDP AES-128-CTR + HMAC-SHA256 + XOR-FEC (4-way burst & 40ms static-screen expiry) verified\n");
+    // 8. External keyframe fence must reject stale pre-IDR UDP frameIds (<= highestSeenFrameId=12)
+    LDUdpHeader stalePreIdr;
+    memset(&stalePreIdr, 0, sizeof(stalePreIdr));
+    stalePreIdr.type = LDUdpVideoChunk;
+    stalePreIdr.flags = 0;
+    stalePreIdr.sessionId = 1;
+    stalePreIdr.frameId = 12;
+    stalePreIdr.shardIdx = 0;
+    stalePreIdr.shardCount = 1;
+    stalePreIdr.timestampMs = 1410;
+    stalePreIdr.payloadLen = 32;
+    stalePreIdr.origLen = 32;
+    assertTrue([asmblr ingestHeader:&stalePreIdr payload:dummyP outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey] == nil,
+               "noteExternalKeyframeDelivered must fence out pre-IDR UDP frameId <= highestSeenFrameId");
+    stalePreIdr.frameId = 13;
+    NSData *postIdr = [asmblr ingestHeader:&stalePreIdr payload:dummyP outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey];
+    assertTrue(postIdr != nil && postIdr.length == 32 && !needKey,
+               "post-IDR UDP frameId > highestSeenFrameId must be accepted");
+
+    // 9. Completed held-back P-frame expiring after 150ms must trigger waitingForKeyframe (prevents silent freeze)
+    {
+        LDUDPAssembler *holdAsm = [[LDUDPAssembler alloc] init];
+        LDUdpHeader k1 = {0};
+        k1.type = LDUdpVideoChunk; k1.flags = 1; k1.sessionId = 1; k1.frameId = 1;
+        k1.shardIdx = 0; k1.shardCount = 1; k1.timestampMs = 100; k1.payloadLen = 32; k1.origLen = 32;
+        assertTrue([holdAsm ingestHeader:&k1 payload:dummyP outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey] != nil,
+                   "holdAsm initial IDR delivered");
+        // Frame 2 partial (1 of 2 shards), Frame 3 complete -> Frame 3 held back as completed
+        LDUdpHeader p2 = k1; p2.flags = 0; p2.frameId = 2; p2.shardCount = 2;
+        assertTrue([holdAsm ingestHeader:&p2 payload:dummyP outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey] == nil,
+                   "holdAsm partial frame 2 waits");
+        LDUdpHeader p3 = k1; p3.flags = 0; p3.frameId = 3; p3.shardCount = 1;
+        assertTrue([holdAsm ingestHeader:&p3 payload:dummyP outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey] == nil && !needKey,
+                   "holdAsm completed frame 3 held back behind frame 2");
+        assertTrue([holdAsm expireStaleSlotsAtNow:(CACurrentMediaTime() + 0.20)] == YES && holdAsm.waitingForKeyframe == YES,
+                   "expiring held-back completed frame must request keyframe instead of silent freeze");
+    }
+
+    // 10. independentFrames (dirty tiles): later tile completing first must NOT evict earlier in-flight tile,
+    //     and out-of-bounds FEC gStart/gLen must not poison slot->dataCount
+    {
+        LDUDPAssembler *tileAsm = [[LDUDPAssembler alloc] init];
+        tileAsm.independentFrames = YES;
+        LDUdpHeader t19a = {0};
+        t19a.type = LDUdpDirtyTileChunk; t19a.sessionId = 1; t19a.frameId = 19;
+        t19a.shardIdx = 0; t19a.shardCount = 2; t19a.timestampMs = 500; t19a.payloadLen = 32; t19a.origLen = 32;
+        assertTrue([tileAsm ingestHeader:&t19a payload:dummyP outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey] == nil,
+                   "tile 19 shard 0 buffered");
+        LDUdpHeader t20 = t19a; t20.frameId = 20; t20.shardCount = 1;
+        NSData *done20 = [tileAsm ingestHeader:&t20 payload:dummyP outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey];
+        assertTrue(done20 != nil && done20.length == 32, "tile 20 completes immediately");
+        LDUdpHeader t19b = t19a; t19b.shardIdx = 1;
+        NSData *done19 = [tileAsm ingestHeader:&t19b payload:dummyP outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey];
+        assertTrue(done19 != nil && done19.length == 64, "earlier in-flight tile 19 must survive tile 20 completion");
+
+        // Malformed FEC packet with gStart=512 (out of bounds) must be rejected cleanly
+        LDUdpHeader badFec = {0};
+        badFec.type = LDUdpVideoFec; badFec.sessionId = 1; badFec.frameId = 21;
+        badFec.shardIdx = LD_UDP_MAX_CHUNKS; badFec.shardCount = 1; badFec.payloadLen = 32; badFec.origLen = 32;
+        assertTrue([asmblr ingestHeader:&badFec payload:dummyP outIsKeyframe:&outKey outTimestampMs:&outTs outNeedKeyframe:&needKey] == nil,
+                   "malformed out-of-bounds FEC packet must be rejected cleanly");
+    }
+
+    printf("PASS: UDP AES-128-CTR + HMAC-SHA256 + XOR-FEC (4-way burst, 40ms expiry, IDR fence & bounds safety) verified\n");
 }
 
 static void testClientVideoQueueNoDeathSpiral(void) {
@@ -919,9 +1023,11 @@ int main(int argc, const char * argv[]) {
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
             __block BOOL gotWelcome = NO;
             __block BOOL accepted = YES;
+            __block NSDictionary *badWelcomeInfo = nil;
             badClient.onWelcome = ^(NSDictionary *info) {
                 gotWelcome = YES;
                 accepted = [info[@"ok"] boolValue];
+                badWelcomeInfo = info;
                 dispatch_semaphore_signal(sem);
             };
             badClient.onDisconnected = ^(NSString *reason) {
@@ -937,8 +1043,10 @@ int main(int argc, const char * argv[]) {
                 [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
             }
             assertTrue(gotWelcome && !accepted, "wrong PIN must be rejected");
+            assertTrue(badWelcomeInfo[@"fileToken"] == nil && badWelcomeInfo[@"screenLocked"] == nil && badWelcomeInfo[@"udpKey"] == nil,
+                       "unauthenticated Welcome must not leak fileToken, screenLocked, or udpKey");
             [badClient disconnect];
-            printf("PASS: Wrong PIN rejected cleanly\n");
+            printf("PASS: Wrong PIN rejected cleanly without leaking session secrets\n");
         }
 
         // 2. Correct PIN + trustThisDevice=YES -> Welcome with trustToken + RTT + Clipboard + File Transfer

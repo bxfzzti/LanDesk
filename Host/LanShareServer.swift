@@ -1,9 +1,14 @@
 import Foundation
 import Network
+import CryptoKit
 
 final class LanShareServer {
+    private static let maxConcurrentConnections = 8
+    private static let maxRequestHeaderBytes = 8192
+
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "com.landesk.share.http")
+    private var activeConnections: Int = 0
     private(set) var isRunning: Bool = false
     private(set) var actualPort: UInt16 = UInt16(LD_SHARE_PORT)
 
@@ -21,6 +26,33 @@ final class LanShareServer {
             exeDir.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("dist/\(fileName)")
         ]
         return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    private static func sha256Hex(of fileURL: URL) -> String? {
+        guard let fh = try? FileHandle(forReadingFrom: fileURL) else { return nil }
+        defer { try? fh.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk = (try? fh.read(upToCount: 65536)) ?? nil
+            guard let data = chunk, !data.isEmpty else { break }
+            hasher.update(data: data)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func sanitizeHostHeader(_ raw: String) -> String {
+        let fallback = "\(HostConfig.localIPv4Addresses().first ?? "127.0.0.1"):\(self.actualPort)"
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 128 else { return fallback }
+        for scalar in trimmed.unicodeScalars {
+            let v = scalar.value
+            let ok = (v >= 48 && v <= 57) || // 0-9
+                     (v >= 65 && v <= 90) || // A-Z
+                     (v >= 97 && v <= 122) || // a-z
+                     v == 46 || v == 45 || v == 58 || v == 91 || v == 93 // . - : [ ]
+            if !ok { return fallback }
+        }
+        return trimmed
     }
 
     @discardableResult
@@ -71,43 +103,94 @@ final class LanShareServer {
     }
 
     private func handleHTTPConnection(_ conn: NWConnection) {
-        conn.start(queue: queue)
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, _, _ in
-            guard let self = self else {
+        if activeConnections >= Self.maxConcurrentConnections {
+            conn.cancel()
+            return
+        }
+        activeConnections += 1
+        var released = false
+        let releaseConn: () -> Void = { [weak self] in
+            if !released {
+                released = true
                 conn.cancel()
-                return
-            }
-            let reqText = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-            let firstLine = reqText.components(separatedBy: "\r\n").first ?? ""
-            let parts = firstLine.split(separator: " ")
-            let path = parts.count >= 2 ? String(parts[1]) : "/"
-
-            var hostHeader = ""
-            for line in reqText.components(separatedBy: "\r\n") {
-                if line.lowercased().hasPrefix("host:") {
-                    hostHeader = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                    break
+                if let self = self, self.activeConnections > 0 {
+                    self.activeConnections -= 1
                 }
             }
-            if hostHeader.isEmpty {
-                let ip = HostConfig.localIPv4Addresses().first ?? "127.0.0.1"
-                hostHeader = "\(ip):\(self.actualPort)"
-            }
+        }
 
-            if path == "/LanDeskClient.zip" || path == "/LanDeskClient-macOS11+-Universal.zip" {
-                self.sendZipResponse(conn)
-            } else if path == "/update.sh" {
-                self.sendUpdateScriptResponse(conn, hostHeader: hostHeader)
-            } else if path == "/" || path == "/index.html" {
-                self.sendIndexResponse(conn, hostHeader: hostHeader)
-            } else {
-                self.sendPlainResponse(conn, status: "404 Not Found", body: "Not Found")
+        let timeoutWork = DispatchWorkItem {
+            releaseConn()
+        }
+        queue.asyncAfter(deadline: .now() + 8.0, execute: timeoutWork)
+
+        conn.start(queue: queue)
+        var requestBuf = Data()
+        func readHeaders() {
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, isComplete, error in
+                guard let self = self, !released else {
+                    timeoutWork.cancel()
+                    releaseConn()
+                    return
+                }
+                if let data = data, !data.isEmpty {
+                    requestBuf.append(data)
+                }
+                let headerEnd = Data("\r\n\r\n".utf8)
+                let hasEnd = requestBuf.range(of: headerEnd) != nil
+                if !hasEnd && !isComplete && error == nil && requestBuf.count < Self.maxRequestHeaderBytes {
+                    readHeaders()
+                    return
+                }
+                timeoutWork.cancel()
+                guard requestBuf.count <= Self.maxRequestHeaderBytes else {
+                    self.sendPlainResponse(conn, status: "431 Request Header Fields Too Large", body: "Header Too Large", onDone: releaseConn)
+                    return
+                }
+                let reqText = String(data: requestBuf, encoding: .utf8) ?? ""
+                let firstLine = reqText.components(separatedBy: "\r\n").first ?? ""
+                let parts = firstLine.split(separator: " ")
+                let rawPath = parts.count >= 2 ? String(parts[1]) : "/"
+                let path = rawPath.split(separator: "?", maxSplits: 1).first.map(String.init) ?? "/"
+
+                var rawHostHeader = ""
+                for line in reqText.components(separatedBy: "\r\n") {
+                    if line.lowercased().hasPrefix("host:") {
+                        rawHostHeader = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                        break
+                    }
+                }
+                let hostHeader = self.sanitizeHostHeader(rawHostHeader)
+
+                if path == "/LanDeskClient.zip" || path == "/LanDeskClient-macOS11+-Universal.zip" {
+                    self.sendZipResponse(conn, onDone: releaseConn)
+                } else if path == "/update.sh" {
+                    self.sendUpdateScriptResponse(conn, hostHeader: hostHeader, onDone: releaseConn)
+                } else if path == "/" || path == "/index.html" {
+                    self.sendIndexResponse(conn, hostHeader: hostHeader, onDone: releaseConn)
+                } else {
+                    self.sendPlainResponse(conn, status: "404 Not Found", body: "Not Found", onDone: releaseConn)
+                }
             }
         }
+        readHeaders()
     }
 
-    private func sendUpdateScriptResponse(_ conn: NWConnection, hostHeader: String) {
+    private func sendUpdateScriptResponse(_ conn: NWConnection, hostHeader: String, onDone: @escaping () -> Void) {
         let baseURL = "http://\(hostHeader)"
+        let shaLine: String
+        if let zipURL = locateClientZip(), let sha = Self.sha256Hex(of: zipURL) {
+            shaLine = """
+            EXPECTED_SHA="\(sha)"
+            ACTUAL_SHA="$(shasum -a 256 "$TMP_DIR/LanDeskClient.zip" | awk '{print $1}')"
+            if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+              echo "✗ 下载校验失败 (SHA-256 不匹配)" >&2
+              exit 1
+            fi
+            """
+        } else {
+            shaLine = ""
+        }
         let script = """
         #!/bin/bash
         set -euo pipefail
@@ -115,6 +198,7 @@ final class LanShareServer {
         TMP_DIR="$(mktemp -d)"
         trap 'rm -rf "$TMP_DIR"' EXIT
         curl -fSL "\(baseURL)/LanDeskClient.zip" -o "$TMP_DIR/LanDeskClient.zip"
+        \(shaLine)
         ditto -xk "$TMP_DIR/LanDeskClient.zip" "$TMP_DIR"
         pkill -TERM -x LanDeskClient 2>/dev/null || true
         sleep 0.5
@@ -124,31 +208,57 @@ final class LanShareServer {
         echo "✓ 已更新 /Applications/LanDeskClient.app，正在启动..."
         open /Applications/LanDeskClient.app
         """
-        sendPlainResponse(conn, status: "200 OK", contentType: "text/plain; charset=utf-8", body: script)
+        sendPlainResponse(conn, status: "200 OK", contentType: "text/plain; charset=utf-8", body: script, onDone: onDone)
     }
 
-    private func sendZipResponse(_ conn: NWConnection) {
-        guard let zipURL = locateClientZip(), let zipData = try? Data(contentsOf: zipURL) else {
+    private func sendZipResponse(_ conn: NWConnection, onDone: @escaping () -> Void) {
+        guard let zipURL = locateClientZip(),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: zipURL.path),
+              let fileSize = (attrs[.size] as? NSNumber)?.intValue,
+              fileSize > 0,
+              let fh = try? FileHandle(forReadingFrom: zipURL) else {
             sendPlainResponse(
                 conn,
                 status: "404 Not Found",
-                body: "Client zip not bundled. Download from https://desk.dayai.vip"
+                body: "Client zip not bundled. Download from https://desk.dayai.vip",
+                onDone: onDone
             )
             return
         }
         let header = "HTTP/1.1 200 OK\r\n" +
             "Content-Type: application/zip\r\n" +
             "Content-Disposition: attachment; filename=\"LanDeskClient-macOS11+-Universal.zip\"\r\n" +
-            "Content-Length: \(zipData.count)\r\n" +
+            "Content-Length: \(fileSize)\r\n" +
             "Connection: close\r\n\r\n"
-        var payload = Data(header.utf8)
-        payload.append(zipData)
-        conn.send(content: payload, completion: .contentProcessed { _ in
-            conn.cancel()
+
+        func streamNextChunk() {
+            let chunk = (try? fh.read(upToCount: 262144)) ?? nil
+            guard let data = chunk, !data.isEmpty else {
+                try? fh.close()
+                onDone()
+                return
+            }
+            conn.send(content: data, completion: .contentProcessed { err in
+                if err != nil {
+                    try? fh.close()
+                    onDone()
+                    return
+                }
+                streamNextChunk()
+            })
+        }
+
+        conn.send(content: Data(header.utf8), completion: .contentProcessed { err in
+            if err != nil {
+                try? fh.close()
+                onDone()
+                return
+            }
+            streamNextChunk()
         })
     }
 
-    private func sendIndexResponse(_ conn: NWConnection, hostHeader: String) {
+    private func sendIndexResponse(_ conn: NWConnection, hostHeader: String, onDone: @escaping () -> Void) {
         let hostName = ProcessInfo.processInfo.hostName
             .replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
@@ -162,7 +272,6 @@ final class LanShareServer {
         } else {
             sizeMB = "未内置离线包（请访问 desk.dayai.vip）"
         }
-        let pin = HostConfig.shared.pin
         let oneLine = "curl -fsSL http://\(hostHeader)/update.sh | bash"
         let html = """
         <!doctype html>
@@ -191,7 +300,7 @@ final class LanShareServer {
             <a class="btn" href="/LanDeskClient.zip">立即下载客户端（\(sizeMB)）</a>
             <div class="meta">
               <div><strong>主控端终端一键自动安装 / 升级（推荐，免手动解压与修复）：</strong><code>\(oneLine)</code></div>
-              <div style="margin-top:12px;"><strong>当前主机配对码：</strong><code>\(pin)</code></div>
+              <div style="margin-top:12px;"><strong>配对码提示：</strong>请在被控端 Mac 顶部菜单栏 LanDesk 图标中查看 6 位配对码（为安全起见，网页端不再明文展示）。</div>
             </div>
           </div>
         </body>
@@ -202,17 +311,17 @@ final class LanShareServer {
         var payload = Data(header.utf8)
         payload.append(body)
         conn.send(content: payload, completion: .contentProcessed { _ in
-            conn.cancel()
+            onDone()
         })
     }
 
-    private func sendPlainResponse(_ conn: NWConnection, status: String, contentType: String = "text/plain; charset=utf-8", body: String) {
+    private func sendPlainResponse(_ conn: NWConnection, status: String, contentType: String = "text/plain; charset=utf-8", body: String, onDone: @escaping () -> Void) {
         let data = Data(body.utf8)
         let header = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(data.count)\r\nConnection: close\r\n\r\n"
         var payload = Data(header.utf8)
         payload.append(data)
         conn.send(content: payload, completion: .contentProcessed { _ in
-            conn.cancel()
+            onDone()
         })
     }
 }

@@ -24,6 +24,7 @@
 
 - (void)start {
     [self stop];
+    self.lastDigestHex = @"";
     self.lastChangeCount = NSPasteboard.generalPasteboard.changeCount;
     __weak typeof(self) weakSelf = self;
     self.timer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
@@ -42,16 +43,20 @@
     NSString *digest = [self sha256Hex:content kind:kind];
     if ([digest isEqualToString:self.lastDigestHex]) return;
 
-    self.lastDigestHex = digest;
     NSPasteboard *pb = NSPasteboard.generalPasteboard;
-    [pb clearContents];
     if (kind == LDClipboardText) {
         NSString *str = [[NSString alloc] initWithData:content encoding:NSUTF8StringEncoding];
-        if (str) [pb setString:str forType:NSPasteboardTypeString];
+        if (!str) return;
+        self.lastDigestHex = digest;
+        [pb clearContents];
+        [pb setString:str forType:NSPasteboardTypeString];
+        self.lastChangeCount = pb.changeCount;
     } else if (kind == LDClipboardPNG) {
+        self.lastDigestHex = digest;
+        [pb clearContents];
         [pb setData:content forType:NSPasteboardTypePNG];
+        self.lastChangeCount = pb.changeCount;
     }
-    self.lastChangeCount = pb.changeCount;
 }
 
 - (void)poll {
@@ -81,7 +86,11 @@
             self.lastDigestHex = digest;
             self.onLocalChange(LDClipboardPNG, png);
         }
+        return;
     }
+
+    // Unsupported pasteboard content (e.g. Finder file / TIFF): clear digest so copying previous text again syncs
+    self.lastDigestHex = @"";
 }
 
 - (NSString *)sha256Hex:(NSData *)data kind:(uint8_t)kind {

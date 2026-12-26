@@ -12,8 +12,10 @@ final class CursorTracker {
     private var running = false
     private var lastSeed: Int32 = -1
     private var lastSentCursorId: UInt32 = 0
+    // Bounded 64-entry LRU matching Client LDVideoView.cursorCache so host and client never desync
+    private static let maxClientCacheEntries = 64
     private var sentCursorIds: Set<UInt32> = []
-    private var cachedShapes: [UInt32: Data] = [:]
+    private var sentCursorOrder: [UInt32] = []
 
     private let seedFn: SeedFn?
 
@@ -30,7 +32,8 @@ final class CursorTracker {
     }
 
     deinit {
-        stop()
+        timer?.cancel()
+        timer = nil
     }
 
     func start() {
@@ -40,7 +43,7 @@ final class CursorTracker {
             self.lastSeed = -1
             self.lastSentCursorId = 0
             self.sentCursorIds.removeAll()
-            self.cachedShapes.removeAll()
+            self.sentCursorOrder.removeAll()
 
             let t = DispatchSource.makeTimerSource(queue: self.pollQueue)
             t.schedule(deadline: .now(), repeating: .milliseconds(33), leeway: .milliseconds(5))
@@ -61,13 +64,14 @@ final class CursorTracker {
             self.lastSeed = -1
             self.lastSentCursorId = 0
             self.sentCursorIds.removeAll()
-            self.cachedShapes.removeAll()
+            self.sentCursorOrder.removeAll()
         }
     }
 
     func resetClientCache() {
         pollQueue.async { [weak self] in
             self?.sentCursorIds.removeAll()
+            self?.sentCursorOrder.removeAll()
             self?.lastSentCursorId = 0
             self?.lastSeed = -1
             self?.checkSeedOnPollQueue(force: true)
@@ -97,11 +101,19 @@ final class CursorTracker {
                 }
                 self.lastSentCursorId = cap.cursorId
                 if self.sentCursorIds.contains(cap.cursorId) {
+                    if let idx = self.sentCursorOrder.firstIndex(of: cap.cursorId) {
+                        self.sentCursorOrder.remove(at: idx)
+                    }
+                    self.sentCursorOrder.append(cap.cursorId)
                     self.onCursorId?(cap.cursorId, true)
                 } else {
                     self.sentCursorIds.insert(cap.cursorId)
+                    self.sentCursorOrder.append(cap.cursorId)
+                    while self.sentCursorOrder.count > Self.maxClientCacheEntries {
+                        let evicted = self.sentCursorOrder.removeFirst()
+                        self.sentCursorIds.remove(evicted)
+                    }
                     if let packet = cap.packetData {
-                        self.cachedShapes[cap.cursorId] = packet
                         self.onCursorShape?(packet)
                     }
                 }

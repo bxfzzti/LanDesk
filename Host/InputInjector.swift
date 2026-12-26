@@ -2,9 +2,20 @@ import Foundation
 import CoreGraphics
 
 final class InputInjector {
-    var activeDisplayID: CGDirectDisplayID = CGMainDisplayID() {
-        didSet {
-            if oldValue != activeDisplayID {
+    private var _activeDisplayID: CGDirectDisplayID = CGMainDisplayID()
+    var activeDisplayID: CGDirectDisplayID {
+        get {
+            boundsLock.lock()
+            let v = _activeDisplayID
+            boundsLock.unlock()
+            return v
+        }
+        set {
+            boundsLock.lock()
+            let changed = (_activeDisplayID != newValue)
+            _activeDisplayID = newValue
+            boundsLock.unlock()
+            if changed {
                 refreshDisplayBounds()
             }
         }
@@ -178,13 +189,16 @@ final class InputInjector {
             }
             let isPrecise = ((payload.scrollFlags >> 16) & 0x1) != 0
 
-            var dy = Int32(payload.deltaY.rounded())
-            var dx = Int32(payload.deltaX.rounded())
-            if dy == 0 && abs(payload.deltaY) > 0.05 {
-                dy = payload.deltaY > 0 ? 1 : -1
+            guard payload.deltaX.isFinite && payload.deltaY.isFinite else { break }
+            let clampedY = max(-10000.0, min(10000.0, payload.deltaY))
+            let clampedX = max(-10000.0, min(10000.0, payload.deltaX))
+            var dy = Int32(clampedY.rounded())
+            var dx = Int32(clampedX.rounded())
+            if dy == 0 && abs(clampedY) > 0.05 {
+                dy = clampedY > 0 ? 1 : -1
             }
-            if dx == 0 && abs(payload.deltaX) > 0.05 {
-                dx = payload.deltaX > 0 ? 1 : -1
+            if dx == 0 && abs(clampedX) > 0.05 {
+                dx = clampedX > 0 ? 1 : -1
             }
 
             // Never inject zero-delta phase-only packets or synthetic gesture phases without HID gesture IDs;
@@ -295,10 +309,14 @@ final class InputInjector {
             } else {
                 let dropped = currentModifiers.subtracting(flags)
                 currentModifiers = flags
+                var postedDroppedKey = false
                 for kc in Array(pressedModifierKeyCodes) {
                     if let bit = modifierFlag(for: kc), dropped.contains(bit) {
                         pressedModifierKeyCodes.remove(kc)
                         postFlagsChanged(keyCode: kc, flags: flags)
+                        if kc == keyCode {
+                            postedDroppedKey = true
+                        }
                     }
                 }
                 if keyCode != 0 {
@@ -309,7 +327,9 @@ final class InputInjector {
                             pressedModifierKeyCodes.remove(keyCode)
                         }
                     }
-                    postFlagsChanged(keyCode: keyCode, flags: flags)
+                    if !postedDroppedKey {
+                        postFlagsChanged(keyCode: keyCode, flags: flags)
+                    }
                 }
             }
         default:

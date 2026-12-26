@@ -12,8 +12,12 @@ final class HostUDPSocket {
 
     // Protected by stateLock for safe concurrent access between udpQueue (recv/ACK) & udpSendQueue (paced send)
     private var sessionId: UInt32 = 0
+    private var sessionGen: UInt64 = 0
     private var sessionKey: Data = Data()
     private var cryptoCtx = LDUdpCryptoCtx()
+    private var expectedPeerIP: String? = nil
+    private var lastHelloSeq: UInt32 = 0
+    private var hasLastHelloSeq = false
     private var hasPeer = false
     private var peerAddr = sockaddr_storage()
     private var peerAddrLen: socklen_t = 0
@@ -22,8 +26,11 @@ final class HostUDPSocket {
     private var sendErrorWindowStartNs: UInt64 = 0
 
     // Accessed strictly on udpSendQueue
+    private var sendSessionGen: UInt64 = 0
     private var videoFrameSeq: UInt32 = 0
     private var tileFrameSeq: UInt32 = 0
+    private var audioPacketSeq: UInt32 = 0
+    private var cursorPacketSeq: UInt32 = 0
 
     // Recv/ACK buffers strictly on udpQueue
     private let recvBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: 1536)
@@ -139,15 +146,18 @@ final class HostUDPSocket {
     func stop() {
         _ = _markQueueOnce
         let work = {
+            self.stateLock.lock()
+            let oldFd = self.fd
+            self.fd = -1
+            self.stateLock.unlock()
+            // Drain any in-flight sendto on udpSendQueue before closing the socket fd
+            self.udpSendQueue.sync {}
             if let src = self.readSource {
                 self.readSource = nil
                 src.cancel()
-            } else if self.fd >= 0 {
-                Darwin.close(self.fd)
+            } else if oldFd >= 0 {
+                Darwin.close(oldFd)
             }
-            self.stateLock.lock()
-            self.fd = -1
-            self.stateLock.unlock()
             self.boundPort = 0
             self.clearSessionOnQueue()
         }
@@ -163,15 +173,57 @@ final class HostUDPSocket {
         udpQueue.setSpecific(key: Self.queueKey, value: 1)
     }()
 
-    func configureSession(sessionId: UInt32, key: Data) {
+    private static func normalizeIPString(_ raw: String?) -> String? {
+        guard let raw = raw, !raw.isEmpty else { return nil }
+        var s = raw.lowercased()
+        if let pct = s.firstIndex(of: "%") {
+            s = String(s[..<pct])
+        }
+        if s.hasPrefix("::ffff:") {
+            s = String(s.dropFirst(7))
+        }
+        return s.isEmpty ? nil : s
+    }
+
+    private static func ipString(from addr: sockaddr_storage) -> String? {
+        var copy = addr
+        var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        let saLen: socklen_t = (Int32(copy.ss_family) == AF_INET6)
+            ? socklen_t(MemoryLayout<sockaddr_in6>.size)
+            : socklen_t(MemoryLayout<sockaddr_in>.size)
+        let rc = withUnsafePointer(to: &copy) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                getnameinfo(sa, saLen, &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
+            }
+        }
+        guard rc == 0 else { return nil }
+        return normalizeIPString(String(cString: host))
+    }
+
+    private func syncSendGenOnSendQueue(_ curGen: UInt64) {
+        if sendSessionGen != curGen {
+            sendSessionGen = curGen
+            videoFrameSeq = 0
+            tileFrameSeq = 0
+            audioPacketSeq = 0
+            cursorPacketSeq = 0
+        }
+    }
+
+    func configureSession(sessionId: UInt32, key: Data, expectedPeerIP: String? = nil) {
         _ = _markQueueOnce
+        let normPeer = Self.normalizeIPString(expectedPeerIP)
         udpQueue.async { [weak self] in
             guard let self = self else { return }
             self.clearSessionOnQueue()
             guard sessionId != 0, key.count == Int(LD_UDP_KEY_SIZE) else { return }
             self.stateLock.lock()
+            self.sessionGen &+= 1
             self.sessionId = sessionId
             self.sessionKey = key
+            self.expectedPeerIP = normPeer
+            self.lastHelloSeq = 0
+            self.hasLastHelloSeq = false
             _ = key.withUnsafeBytes { raw -> Bool in
                 guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
                 return ld_udp_crypto_init(&self.cryptoCtx, ptr)
@@ -189,8 +241,12 @@ final class HostUDPSocket {
 
     private func clearSessionOnQueue() {
         stateLock.lock()
+        self.sessionGen &+= 1
         self.sessionId = 0
         self.sessionKey = Data()
+        self.expectedPeerIP = nil
+        self.lastHelloSeq = 0
+        self.hasLastHelloSeq = false
         if self.cryptoCtx.initialized {
             ld_udp_crypto_destroy(&self.cryptoCtx)
         }
@@ -201,11 +257,6 @@ final class HostUDPSocket {
         self.sendErrorStreak = 0
         self.sendErrorWindowStartNs = 0
         stateLock.unlock()
-
-        udpSendQueue.async { [weak self] in
-            self?.videoFrameSeq = 0
-            self?.tileFrameSeq = 0
-        }
     }
 
     private func drainIncomingDatagrams() {
@@ -258,6 +309,7 @@ final class HostUDPSocket {
 
             switch LDUdpPacketType(rawValue: UInt32(hdr.type)) {
             case LDUdpHello:
+                let senderIP = Self.ipString(from: fromAddr)
                 var ackHdr = LDUdpHeader()
                 ackHdr.type = UInt8(LDUdpAck.rawValue)
                 ackHdr.flags = 0
@@ -270,21 +322,37 @@ final class HostUDPSocket {
                 ackHdr.origLen = 0
 
                 var ackLen: Int = 0
+                var acceptedHello = false
+                var wasActive = false
+                var sealedAck = false
                 stateLock.lock()
-                let wasActive = transportActive
-                peerAddr = fromAddr
-                peerAddrLen = fromLen
-                hasPeer = true
-                transportActive = true
-                sendErrorStreak = 0
-                sendErrorWindowStartNs = 0
-                let sealedAck = cryptoCtx.initialized && ld_udp_seal_packet_ctx(&cryptoCtx, &ackHdr, nil, ackScratch, Int(LD_UDP_MAX_PACKET), &ackLen)
+                let ipAllowed: Bool
+                if let exp = expectedPeerIP, let got = senderIP {
+                    let isLoopbackPair = (exp == "127.0.0.1" || exp == "::1") && (got == "127.0.0.1" || got == "::1")
+                    ipAllowed = (exp == got) || isLoopbackPair
+                } else {
+                    ipAllowed = true
+                }
+                let seqFresh = !hasLastHelloSeq || Int32(bitPattern: hdr.frameId &- lastHelloSeq) > 0
+                if ipAllowed && seqFresh && sessionId == sid && cryptoCtx.initialized {
+                    acceptedHello = true
+                    lastHelloSeq = hdr.frameId
+                    hasLastHelloSeq = true
+                    wasActive = transportActive
+                    peerAddr = fromAddr
+                    peerAddrLen = fromLen
+                    hasPeer = true
+                    transportActive = true
+                    sendErrorStreak = 0
+                    sendErrorWindowStartNs = 0
+                    sealedAck = ld_udp_seal_packet_ctx(&cryptoCtx, &ackHdr, nil, ackScratch, Int(LD_UDP_MAX_PACKET), &ackLen)
+                }
                 stateLock.unlock()
 
-                if sealedAck {
+                if acceptedHello && sealedAck {
                     _ = sendDatagramBuffer(ackScratch, to: &fromAddr, addrLen: fromLen, len: ackLen, trackFailures: false)
                 }
-                if !wasActive {
+                if acceptedHello && !wasActive {
                     HostLog.info("BSD UDP video transport activated for session \(sid)")
                     onHandshakeActivated?()
                 }
@@ -454,16 +522,21 @@ final class HostUDPSocket {
             guard let self = self else { completion(false); return }
             self.stateLock.lock()
             let sid = self.sessionId
+            let curGen = self.sessionGen
             let active = self.hasPeer && self.transportActive && self.cryptoCtx.initialized
             self.stateLock.unlock()
             guard active, sid != 0 else {
                 completion(false)
                 return
             }
+            self.syncSendGenOnSendQueue(curGen)
             let totalLen = 2 + aacData.count
             guard totalLen <= Int(LD_UDP_MAX_CHUNK) else { completion(false); return }
 
-            // [2B seq][aacData] -> pack in fecScratch temporarily to avoid allocation
+            // [2B seq][aacData] -> pack in fecScratch temporarily to avoid allocation;
+            // use monotonic 32-bit audioPacketSeq for hdr.frameId to prevent AES-CTR IV reuse.
+            self.audioPacketSeq &+= 1
+            if self.audioPacketSeq == 0 { self.audioPacketSeq = 1 }
             ld_put_u16(self.fecScratch, seq)
             aacData.withUnsafeBytes { raw in
                 if let ptr = raw.bindMemory(to: UInt8.self).baseAddress {
@@ -474,7 +547,7 @@ final class HostUDPSocket {
             hdr.type = UInt8(LDUdpAudioAAC.rawValue)
             hdr.flags = 0
             hdr.sessionId = sid
-            hdr.frameId = UInt32(seq)
+            hdr.frameId = self.audioPacketSeq
             hdr.shardIdx = 0
             hdr.shardCount = 1
             hdr.timestampMs = tsMs
@@ -491,9 +564,13 @@ final class HostUDPSocket {
             guard let self = self else { return }
             self.stateLock.lock()
             let sid = self.sessionId
+            let curGen = self.sessionGen
             let active = self.hasPeer && self.transportActive && self.cryptoCtx.initialized
             self.stateLock.unlock()
             guard active, sid != 0 else { return }
+            self.syncSendGenOnSendQueue(curGen)
+            self.cursorPacketSeq &+= 1
+            if self.cursorPacketSeq == 0 { self.cursorPacketSeq = 1 }
 
             ld_put_u32(self.fecScratch, cursorId)
             self.fecScratch[4] = visible ? 1 : 0
@@ -501,7 +578,7 @@ final class HostUDPSocket {
             hdr.type = UInt8(LDUdpCursorId.rawValue)
             hdr.flags = visible ? 1 : 0
             hdr.sessionId = sid
-            hdr.frameId = cursorId
+            hdr.frameId = self.cursorPacketSeq
             hdr.shardIdx = 0
             hdr.shardCount = 1
             hdr.timestampMs = 0
@@ -522,9 +599,11 @@ final class HostUDPSocket {
     ) -> Bool {
         stateLock.lock()
         let sid = sessionId
+        let curGen = sessionGen
         let ready = hasPeer && transportActive && cryptoCtx.initialized && sid != 0
         stateLock.unlock()
         guard ready else { return false }
+        syncSendGenOnSendQueue(curGen)
 
         let maxChunk = Int(LD_UDP_MAX_CHUNK)
         let chunkCount = max(1, (data.count + maxChunk - 1) / maxChunk)

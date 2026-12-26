@@ -24,6 +24,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) double clientPhysicalHeightMm;
 @property (nonatomic, assign) int requestedMaxCaptureWidth;
 @property (nonatomic, assign) BOOL trustThisDevice;
+@property (nonatomic, assign) BOOL disableHEVC;
+@property (nonatomic, assign) BOOL disableMetal;
 
 @property (nonatomic, copy, nullable) void (^onHostsChanged)(NSArray<LDDiscoveredHost *> *hosts);
 @property (nonatomic, copy, nullable) void (^onWelcome)(NSDictionary *info);

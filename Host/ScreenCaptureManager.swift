@@ -209,11 +209,13 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         capW = capW & ~1
         capH = capH & ~1
 
-        self.logicalWidth = logW
-        self.logicalHeight = logH
-        self.pixelWidth = capW
-        self.pixelHeight = capH
-        self.scaleFactor = Double(capW) / Double(logW)
+        pacingLock.withLock {
+            self.logicalWidth = logW
+            self.logicalHeight = logH
+            self.pixelWidth = capW
+            self.pixelHeight = capH
+            self.scaleFactor = Double(capW) / Double(logW)
+        }
 
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let scalesToFit = (capW != rawPxW || capH != rawPxH)
@@ -240,15 +242,36 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
         if #available(macOS 13.0, *), audioEnabled {
             try newStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
         }
-        try await newStream.startCapture()
+        audioQueue.sync {
+            self.silentAudioStreak = 0
+        }
+        setActiveFilter(filter, showCursor: showCursor, scalesToFit: scalesToFit)
+        resetPacingState(fps: fps)
+        pacingLock.withLock {
+            self.stream = newStream
+        }
+
+        do {
+            try await newStream.startCapture()
+        } catch {
+            pacingLock.withLock {
+                if self.stream === newStream {
+                    self.stream = nil
+                }
+            }
+            clearActiveFilter()
+            throw error
+        }
         if Task.isCancelled {
+            pacingLock.withLock {
+                if self.stream === newStream {
+                    self.stream = nil
+                }
+            }
+            clearActiveFilter()
             try? await newStream.stopCapture()
             throw CancellationError()
         }
-        self.stream = newStream
-        self.silentAudioStreak = 0
-        setActiveFilter(filter, showCursor: showCursor, scalesToFit: scalesToFit)
-        resetPacingState(fps: fps)
         return (capW, capH, self.scaleFactor)
     }
 
@@ -285,15 +308,24 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stop() async {
         clearActiveFilter()
-        guard let s = stream else { return }
-        stream = nil
-        try? await s.stopCapture()
+        let s: SCStream? = pacingLock.withLock {
+            let current = stream
+            stream = nil
+            return current
+        }
+        guard let active = s else { return }
+        try? await active.stopCapture()
     }
 
     // MARK: - SCStreamOutput
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of outputType: SCStreamOutputType) {
-        guard CMSampleBufferIsValid(sampleBuffer) else { return }
+        pacingLock.lock()
+        let isCurrent = (self.stream === stream)
+        let curLogW = self.logicalWidth
+        let curLogH = self.logicalHeight
+        pacingLock.unlock()
+        guard isCurrent, CMSampleBufferIsValid(sampleBuffer) else { return }
         if outputType == .screen {
             guard let statusArray = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
                   let info = statusArray.first,
@@ -321,7 +353,7 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
             for r in extractedDirty where r.width > 0 && r.height > 0 {
                 dirtyArea += Double(r.width * r.height)
             }
-            let logicalArea = Double(max(1, logicalWidth * logicalHeight))
+            let logicalArea = Double(max(1, curLogW * curLogH))
             let significantMotion = (dirtyArea >= logicalArea * 0.01)
 
             pacingLock.lock()
@@ -356,6 +388,10 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
+        pacingLock.lock()
+        let isCurrent = (self.stream === stream)
+        pacingLock.unlock()
+        guard isCurrent else { return }
         onError?(error.localizedDescription)
     }
 

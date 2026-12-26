@@ -67,6 +67,7 @@ typedef struct {
     BOOL _canvasNeedsNV12Sync;
     BOOL _renderScheduled;
     atomic_bool _hasRendered;
+    atomic_bool _windowOccludedAtomic;
     atomic_uint_fast64_t _canvasW;
     atomic_uint_fast64_t _canvasH;
     CGSize _drawablePx;
@@ -123,6 +124,7 @@ typedef struct {
         _renderScheduled = NO;
         _drawablePx = CGSizeMake(1280, 800);
         atomic_init(&_hasRendered, false);
+        atomic_init(&_windowOccludedAtomic, false);
         atomic_init(&_canvasW, 0);
         atomic_init(&_canvasH, 0);
 
@@ -243,6 +245,19 @@ typedef struct {
     });
 }
 
+- (BOOL)windowOccluded {
+    return atomic_load(&_windowOccludedAtomic);
+}
+
+- (void)setWindowOccluded:(BOOL)windowOccluded {
+    BOOL wasOccluded = atomic_exchange(&_windowOccludedAtomic, windowOccluded);
+    if (wasOccluded && !windowOccluded) {
+        dispatch_async(self.renderQueue, ^{
+            [self presentCanvasLocked];
+        });
+    }
+}
+
 - (void)updateDrawableSize:(CGSize)boundsSize scale:(CGFloat)scale {
     if (scale < 1.0) scale = 1.0;
     CGFloat pw = MAX(1.0, boundsSize.width * scale);
@@ -283,6 +298,21 @@ typedef struct {
         atomic_store(&self->_canvasH, 0);
         if (self.textureCache) {
             CVMetalTextureCacheFlush(self.textureCache, 0);
+        }
+        if (!self.windowOccluded && self.commandQueue) {
+            id<CAMetalDrawable> drawable = [self.metalLayer nextDrawable];
+            if (drawable) {
+                id<MTLCommandBuffer> cmd = [self.commandQueue commandBuffer];
+                MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture = drawable.texture;
+                rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
+                [enc endEncoding];
+                [cmd presentDrawable:drawable];
+                [cmd commit];
+            }
         }
     });
 }

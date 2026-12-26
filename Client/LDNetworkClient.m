@@ -23,6 +23,58 @@
 static NSString *const kLDClientDeviceIdPref    = @"ld.client.deviceId";
 static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 
+static inline NSDictionary * _Nullable ld_json_dict(NSData *data) {
+    if (!data || data.length == 0) return nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    return [obj isKindOfClass:NSDictionary.class] ? (NSDictionary *)obj : nil;
+}
+
+static inline NSString * _Nullable ld_json_str(NSDictionary * _Nullable dict, NSString *key) {
+    id val = dict[key];
+    return [val isKindOfClass:NSString.class] ? (NSString *)val : nil;
+}
+
+static inline BOOL ld_json_bool(NSDictionary * _Nullable dict, NSString *key, BOOL fallback) {
+    id val = dict[key];
+    return [val isKindOfClass:NSNumber.class] ? [val boolValue] : fallback;
+}
+
+static inline int ld_json_int(NSDictionary * _Nullable dict, NSString *key, int fallback) {
+    id val = dict[key];
+    return [val isKindOfClass:NSNumber.class] ? [val intValue] : fallback;
+}
+
+static inline uint32_t ld_json_uint(NSDictionary * _Nullable dict, NSString *key, uint32_t fallback) {
+    id val = dict[key];
+    return [val isKindOfClass:NSNumber.class] ? [val unsignedIntValue] : fallback;
+}
+
+static inline BOOL ld_replay_window_accept(uint32_t seq, BOOL *hasMax, uint32_t *maxSeq, uint64_t *mask) {
+    if (seq == 0) return NO;
+    if (!(*hasMax)) {
+        *hasMax = YES;
+        *maxSeq = seq;
+        *mask = 1ULL;
+        return YES;
+    }
+    int32_t diff = (int32_t)(seq - *maxSeq);
+    if (diff > 0) {
+        if (diff >= 64) {
+            *mask = 1ULL;
+        } else {
+            *mask = (*mask << diff) | 1ULL;
+        }
+        *maxSeq = seq;
+        return YES;
+    }
+    uint32_t behind = (uint32_t)(-diff);
+    if (behind >= 64) return NO;
+    uint64_t bit = 1ULL << behind;
+    if ((*mask & bit) != 0) return NO;
+    *mask |= bit;
+    return YES;
+}
+
 @interface LDNetworkClient () {
     LDUdpCryptoCtx _udpCryptoCtx;
     LDMousePayload _lastUdpMouse;
@@ -84,6 +136,13 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 @property (nonatomic, assign) CFTimeInterval lastUdpInboundAt;
 @property (nonatomic, assign) CFTimeInterval lastUdpProbeSentAt;
 @property (nonatomic, assign) int udpRecvErrorStreak;
+@property (nonatomic, assign) BOOL hasUdpVideoConfigFrameId;
+@property (nonatomic, assign) uint32_t lastUdpVideoConfigFrameId;
+@property (nonatomic, assign) BOOL hasUdpCursorFrameId;
+@property (nonatomic, assign) uint32_t lastUdpCursorFrameId;
+@property (nonatomic, assign) BOOL hasUdpTileReplayMax;
+@property (nonatomic, assign) uint32_t udpTileReplayMax;
+@property (nonatomic, assign) uint64_t udpTileReplayMask;
 @end
 
 @implementation LDNetworkClient
@@ -497,8 +556,8 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 - (void)sendHello {
     NSString *clientName = NSProcessInfo.processInfo.hostName ?: @"Mac";
     NSString *storedToken = [self storedTrustTokenForKey:self.currentEndpointKey];
-    BOOL hevcOK = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
-    BOOL metalOK = ([LDMetalRenderer preferredMetalDevice] != nil);
+    BOOL hevcOK = !self.disableHEVC && VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
+    BOOL metalOK = !self.disableMetal && ([LDMetalRenderer preferredMetalDevice] != nil);
     double scaleFactor = (self.clientScaleFactor > 0.1) ? self.clientScaleFactor : 1.0;
     NSMutableDictionary *hello = [@{
         @"pin": self.pendingPin ?: @"",
@@ -566,12 +625,9 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 - (void)sendMouse:(const LDMousePayload *)mouse {
     if (!mouse) return;
     LDMousePayload copy = *mouse;
-    BOOL isHighFreq = (copy.subtype == LDMouseMove ||
-                       copy.subtype == LDMouseLeftDrag ||
-                       copy.subtype == LDMouseRightDrag ||
-                       copy.subtype == LDMouseOtherDrag ||
-                       copy.subtype == LDMouseScroll);
-    if (isHighFreq && self.usingUDPTransport) {
+    // Only route pure pointer motion and scroll over UDP; button clicks and drags stay strictly ordered on TCP
+    BOOL isUdpMouse = (copy.subtype == LDMouseMove || copy.subtype == LDMouseScroll);
+    if (isUdpMouse && self.usingUDPTransport) {
         dispatch_async(self.udpQueue, ^{
             if (self.udpFd >= 0 && self->_udpCryptoCtx.initialized && self.udpSessionId != 0 && self.usingUDPTransport) {
                 uint32_t nextSeq = self.udpMouseSeq + 1;
@@ -620,6 +676,13 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
         return;
     }
 
+    // Clear UDP redundant mouse history before TCP click/drag/release so a stale move cannot replay out of order
+    if (self.usingUDPTransport) {
+        dispatch_async(self.udpQueue, ^{
+            self.hasLastUdpMouse = NO;
+        });
+    }
+
     uint8_t buf[LD_MOUSE_PAYLOAD_SIZE];
     ld_write_mouse(buf, &copy);
     NSData *d = [NSData dataWithBytes:buf length:sizeof(buf)];
@@ -633,6 +696,11 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 - (void)sendKey:(const LDKeyPayload *)key {
     if (!key) return;
     LDKeyPayload copy = *key;
+    if (self.usingUDPTransport) {
+        dispatch_async(self.udpQueue, ^{
+            self.hasLastUdpMouse = NO;
+        });
+    }
     uint8_t buf[LD_KEY_PAYLOAD_SIZE];
     ld_write_key(buf, &copy);
     NSData *d = [NSData dataWithBytes:buf length:sizeof(buf)];
@@ -781,8 +849,9 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 - (void)handlePacket:(const LDFrameHeader *)hdr payload:(NSData *)payload {
     switch ((LDMsgType)hdr->type) {
         case LDMsgWelcome: {
-            NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:payload options:0 error:nil];
-            BOOL pendingApproval = [obj[@"pendingApproval"] boolValue];
+            NSDictionary *obj = ld_json_dict(payload);
+            if (!obj) break;
+            BOOL pendingApproval = ld_json_bool(obj, @"pendingApproval", NO);
             if (pendingApproval) {
                 if (self.connectTimeoutTimer) {
                     dispatch_source_set_timer(self.connectTimeoutTimer,
@@ -792,7 +861,7 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
                 }
                 if (self.onWelcome) {
                     dispatch_async(dispatch_get_main_queue(), ^{
-                        self.onWelcome(obj ?: @{});
+                        self.onWelcome(obj);
                     });
                 }
                 break;
@@ -801,27 +870,28 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
                 dispatch_source_cancel(self.connectTimeoutTimer);
                 self.connectTimeoutTimer = nil;
             }
-            BOOL ok = [obj[@"ok"] boolValue];
+            BOOL ok = ld_json_bool(obj, @"ok", NO);
             self.isAuthenticated = ok;
-            LDLogInfo(@"Welcome ok=%d dims=%@x%@ codec=%@ vd=%@ err=%@",
-                      ok, obj[@"screenWidth"] ?: @0, obj[@"screenHeight"] ?: @0,
-                      obj[@"videoCodec"] ?: @"h264",
-                      obj[@"virtualDisplayActive"] ?: @NO, obj[@"error"] ?: @"");
-            NSString *newToken = obj[@"trustToken"];
-            if (ok && [newToken isKindOfClass:NSString.class] && newToken.length > 0) {
+            LDLogInfo(@"Welcome ok=%d dims=%dx%d codec=%@ vd=%d err=%@",
+                      ok, ld_json_int(obj, @"screenWidth", 0), ld_json_int(obj, @"screenHeight", 0),
+                      ld_json_str(obj, @"videoCodec") ?: @"h264",
+                      ld_json_bool(obj, @"virtualDisplayActive", NO), ld_json_str(obj, @"error") ?: @"");
+            NSString *newToken = ld_json_str(obj, @"trustToken");
+            if (ok && newToken.length > 0) {
                 [self storeTrustToken:newToken forKey:self.currentEndpointKey];
             }
             if (ok) {
                 self.lastTcpInboundAt = CACurrentMediaTime();
-                if ([obj[@"fileToken"] isKindOfClass:NSString.class]) {
-                    self.fileToken = obj[@"fileToken"];
+                NSString *ftok = ld_json_str(obj, @"fileToken");
+                if (ftok.length > 0) {
+                    self.fileToken = ftok;
                 }
-                int udpPort = [obj[@"udpPort"] intValue];
-                uint32_t udpSid = [obj[@"udpSessionId"] unsignedIntValue];
-                NSString *udpKeyB64 = [obj[@"udpKey"] isKindOfClass:NSString.class] ? obj[@"udpKey"] : nil;
+                int udpPort = ld_json_int(obj, @"udpPort", 0);
+                uint32_t udpSid = ld_json_uint(obj, @"udpSessionId", 0);
+                NSString *udpKeyB64 = ld_json_str(obj, @"udpKey");
                 NSData *udpKeyData = udpKeyB64 ? [[NSData alloc] initWithBase64EncodedString:udpKeyB64 options:0] : nil;
                 NSString *remoteHost = [self currentTCPRemoteHostString];
-                if (remoteHost.length > 0 && udpPort > 0 && udpSid != 0 && udpKeyData.length == LD_UDP_KEY_SIZE) {
+                if (remoteHost.length > 0 && udpPort > 0 && udpPort <= 65535 && udpSid != 0 && udpKeyData.length == LD_UDP_KEY_SIZE) {
                     if (self.usingUDPTransport && self.expectedUdpSessionId == udpSid && self.expectedUdpPort == (uint16_t)udpPort) {
                         LDLogInfo(@"Reusing active BSD UDP transport (sid=%u port=%d)", udpSid, udpPort);
                     } else {
@@ -836,7 +906,7 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
             }
             if (self.onWelcome) {
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    self.onWelcome(obj ?: @{});
+                    self.onWelcome(obj);
                 });
             }
             break;
@@ -881,18 +951,20 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
                 LDCursorHeader ch;
                 if (ld_read_cursor_header(p, payload.length, &ch)) {
                     NSData *rgbaData = nil;
-                    if (ch.lz4Len > 0 && payload.length >= LD_CURSOR_HEADER_SIZE + ch.lz4Len &&
-                        ch.width > 0 && ch.height > 0 && ch.width <= 256 && ch.height <= 256) {
+                    if (ch.width > 0 && ch.height > 0 && ch.width <= 256 && ch.height <= 256) {
                         size_t rawLen = (size_t)ch.width * (size_t)ch.height * 4;
-                        NSMutableData *decoded = [NSMutableData dataWithLength:rawLen];
-                        size_t outBytes = compression_decode_buffer((uint8_t *)decoded.mutableBytes,
-                                                                    rawLen,
-                                                                    p + LD_CURSOR_HEADER_SIZE,
-                                                                    ch.lz4Len,
-                                                                    NULL,
-                                                                    COMPRESSION_LZ4);
-                        if (outBytes == rawLen) {
-                            rgbaData = decoded;
+                        size_t avail = payload.length - LD_CURSOR_HEADER_SIZE;
+                        if (ch.lz4Len > 0 && (size_t)ch.lz4Len <= avail && (size_t)ch.lz4Len <= rawLen + 4096) {
+                            NSMutableData *decoded = [NSMutableData dataWithLength:rawLen];
+                            size_t outBytes = compression_decode_buffer((uint8_t *)decoded.mutableBytes,
+                                                                        rawLen,
+                                                                        p + LD_CURSOR_HEADER_SIZE,
+                                                                        (size_t)ch.lz4Len,
+                                                                        NULL,
+                                                                        COMPRESSION_LZ4);
+                            if (outBytes == rawLen) {
+                                rgbaData = decoded;
+                            }
                         }
                     }
                     BOOL vis = (ch.visible != 0);
@@ -922,12 +994,12 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
             break;
         case LDMsgControl:
             if (payload.length > 0) {
-                NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:payload options:0 error:nil];
-                if ([obj isKindOfClass:NSDictionary.class]) {
-                    NSString *ev = obj[@"event"];
-                    LDLogInfo(@"Control event=%@", ev ?: obj[@"cmd"] ?: @"unknown");
+                NSDictionary *obj = ld_json_dict(payload);
+                if (obj) {
+                    NSString *ev = ld_json_str(obj, @"event");
+                    LDLogInfo(@"Control event=%@", ev ?: ld_json_str(obj, @"cmd") ?: @"unknown");
                     if ([ev isEqualToString:@"transportMode"]) {
-                        BOOL nowUDP = [obj[@"mode"] isEqualToString:@"udp"];
+                        BOOL nowUDP = [ld_json_str(obj, @"mode") isEqualToString:@"udp"];
                         if (nowUDP) {
                             dispatch_async(self.udpQueue, ^{
                                 if (self.udpFd >= 0 && self.udpSessionId != 0) {
@@ -957,10 +1029,11 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
             }
             break;
         case LDMsgFileAck: {
-            NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:payload options:0 error:nil];
-            NSString *tid = obj[@"id"] ?: @"";
-            BOOL ok = [obj[@"ok"] boolValue];
-            NSString *msg = ok ? (obj[@"savedName"] ?: @"已保存") : (obj[@"error"] ?: @"传输失败");
+            NSDictionary *obj = ld_json_dict(payload);
+            if (!obj) break;
+            NSString *tid = ld_json_str(obj, @"id") ?: @"";
+            BOOL ok = ld_json_bool(obj, @"ok", NO);
+            NSString *msg = ok ? (ld_json_str(obj, @"savedName") ?: @"已保存") : (ld_json_str(obj, @"error") ?: @"传输失败");
             void (^cb)(BOOL, NSString *) = self.fileCallbacks[tid];
             if (cb) {
                 [self.fileCallbacks removeObjectForKey:tid];
@@ -1003,8 +1076,8 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
                     : [NSData data];
                 off += totalLen;
                 if (hdr.type == LDMsgWelcome) {
-                    NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:payload options:0 error:nil];
-                    if ([obj[@"ok"] boolValue]) {
+                    NSDictionary *obj = ld_json_dict(payload);
+                    if (ld_json_bool(obj, @"ok", NO)) {
                         finish(fconn);
                     } else {
                         nw_connection_cancel(fconn);
@@ -1055,9 +1128,9 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
                 NSData *pl = (hdr.length > 0) ? [ackBuf subdataWithRange:NSMakeRange(ackOff + LD_HEADER_SIZE, hdr.length)] : [NSData data];
                 ackOff += tot;
                 if (hdr.type == LDMsgFileAck) {
-                    NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:pl options:0 error:nil];
-                    BOOL ackOK = [obj[@"ok"] boolValue];
-                    NSString *ackMsg = ackOK ? (obj[@"savedName"] ?: @"已保存") : (obj[@"error"] ?: @"传输失败");
+                    NSDictionary *obj = ld_json_dict(pl);
+                    BOOL ackOK = ld_json_bool(obj, @"ok", NO);
+                    NSString *ackMsg = ackOK ? (ld_json_str(obj, @"savedName") ?: @"已保存") : (ld_json_str(obj, @"error") ?: @"传输失败");
                     onAck(ackOK, ackMsg);
                     return;
                 }
@@ -1207,14 +1280,38 @@ static NSString *const kLDClientTrustTokensPref = @"ld.client.trustTokens";
 
         // Try dedicated secondary TLS-TCP data lane if supported by Host
         __block nw_connection_t dedicatedConn = nil;
+        __block BOOL laneTimedOut = NO;
+        NSLock *laneLock = [[NSLock alloc] init];
         NSString *ftok = self.fileToken;
         if (ftok.length > 0 && self.lastConnectEndpoint != nil) {
             dispatch_semaphore_t laneSem = dispatch_semaphore_create(0);
             [self openSecondaryFileConnectionWithToken:ftok completion:^(nw_connection_t _Nullable fconn) {
-                dedicatedConn = fconn;
+                BOOL shouldCancel = NO;
+                [laneLock lock];
+                if (laneTimedOut) {
+                    shouldCancel = (fconn != nil);
+                } else {
+                    dedicatedConn = fconn;
+                }
+                [laneLock unlock];
+                if (shouldCancel) {
+                    nw_connection_cancel(fconn);
+                }
                 dispatch_semaphore_signal(laneSem);
             }];
-            dispatch_semaphore_wait(laneSem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+            if (dispatch_semaphore_wait(laneSem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0) {
+                nw_connection_t late = nil;
+                [laneLock lock];
+                laneTimedOut = YES;
+                if (dedicatedConn) {
+                    late = dedicatedConn;
+                    dedicatedConn = nil;
+                }
+                [laneLock unlock];
+                if (late) {
+                    nw_connection_cancel(late);
+                }
+            }
         }
 
         dispatch_semaphore_t ackSem = nil;
@@ -1443,7 +1540,8 @@ static void ld_set_socket_buf_best_effort(int fd, int optname, const int *sizes,
 }
 
 - (void)syncUDPStaleTimerLocked {
-    BOOL needTimer = (self.udpFd >= 0 && self.usingUDPTransport && [self.udpAssembler hasActiveRecoveryWork]);
+    BOOL needTimer = (self.udpFd >= 0 && self.usingUDPTransport &&
+                      ([self.udpAssembler hasActiveRecoveryWork] || [self.dirtyTileAssembler hasActiveRecoveryWork]));
     if (needTimer) {
         if (!self.udpStaleTimer) {
             dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.udpQueue);
@@ -1459,9 +1557,11 @@ static void ld_set_socket_buf_best_effort(int fd, int optname, const int *sizes,
                     [self syncUDPStaleTimerLocked];
                     return;
                 }
-                if ([self.udpAssembler expireStaleSlotsAtNow:CACurrentMediaTime()]) {
+                CFTimeInterval now = CACurrentMediaTime();
+                if ([self.udpAssembler expireStaleSlotsAtNow:now]) {
                     [self requestKeyframeThrottled];
                 }
+                [self.dirtyTileAssembler expireStaleSlotsAtNow:now];
                 [self syncUDPStaleTimerLocked];
             });
             dispatch_resume(t);
@@ -1496,6 +1596,13 @@ static void ld_set_socket_buf_best_effort(int fd, int optname, const int *sizes,
         self.lastUdpProbeSentAt = 0;
         atomic_store(&self->_lastUdpInboundMs, 0);
         self.udpRecvErrorStreak = 0;
+        self.hasUdpVideoConfigFrameId = NO;
+        self.lastUdpVideoConfigFrameId = 0;
+        self.hasUdpCursorFrameId = NO;
+        self.lastUdpCursorFrameId = 0;
+        self.hasUdpTileReplayMax = NO;
+        self.udpTileReplayMax = 0;
+        self.udpTileReplayMask = 0;
         [self.udpAssembler reset];
         [self.dirtyTileAssembler reset];
     });
@@ -1579,6 +1686,13 @@ static void ld_set_socket_buf_best_effort(int fd, int optname, const int *sizes,
         self.lastUdpProbeSentAt = 0;
         atomic_store(&self->_lastUdpInboundMs, 0);
         self.udpRecvErrorStreak = 0;
+        self.hasUdpVideoConfigFrameId = NO;
+        self.lastUdpVideoConfigFrameId = 0;
+        self.hasUdpCursorFrameId = NO;
+        self.lastUdpCursorFrameId = 0;
+        self.hasUdpTileReplayMax = NO;
+        self.udpTileReplayMax = 0;
+        self.udpTileReplayMask = 0;
         [self.udpAssembler reset];
         [self.dirtyTileAssembler reset];
 
@@ -1723,7 +1837,13 @@ static void ld_set_socket_buf_best_effort(int fd, int optname, const int *sizes,
                 break;
 
             case LDUdpVideoConfig:
-                if (hdr.payloadLen > 0 && self.onVideoConfig) {
+                if (hdr.payloadLen > 0 && self.onVideoConfig && hdr.frameId != 0) {
+                    if (self.hasUdpVideoConfigFrameId &&
+                        (int32_t)(hdr.frameId - self.lastUdpVideoConfigFrameId) <= 0) {
+                        break;
+                    }
+                    self.hasUdpVideoConfigFrameId = YES;
+                    self.lastUdpVideoConfigFrameId = hdr.frameId;
                     NSData *cfg = [NSData dataWithBytes:plain length:hdr.payloadLen];
                     dispatch_async(self.videoQueue, ^{
                         if (self.onVideoConfig) {
@@ -1767,7 +1887,13 @@ static void ld_set_socket_buf_best_effort(int fd, int optname, const int *sizes,
                 break;
 
             case LDUdpCursorId:
-                if (self.onCursorShape && hdr.payloadLen >= 5) {
+                if (self.onCursorShape && hdr.payloadLen >= 5 && hdr.frameId != 0) {
+                    if (self.hasUdpCursorFrameId &&
+                        (int32_t)(hdr.frameId - self.lastUdpCursorFrameId) <= 0) {
+                        break;
+                    }
+                    self.hasUdpCursorFrameId = YES;
+                    self.lastUdpCursorFrameId = hdr.frameId;
                     uint32_t cid = ld_get_u32(plain);
                     BOOL vis = (plain[4] != 0);
                     dispatch_async(dispatch_get_main_queue(), ^{
@@ -1780,7 +1906,9 @@ static void ld_set_socket_buf_best_effort(int fd, int optname, const int *sizes,
 
             case LDUdpDirtyTileChunk: {
                 if (hdr.shardCount == 1 && hdr.shardIdx == 0 && hdr.payloadLen >= LD_DIRTY_TILE_HEADER_SIZE) {
-                    [self handleDirtyTilePayloadBytes:plain length:hdr.payloadLen];
+                    if (ld_replay_window_accept(hdr.frameId, &_hasUdpTileReplayMax, &_udpTileReplayMax, &_udpTileReplayMask)) {
+                        [self handleDirtyTilePayloadBytes:plain length:hdr.payloadLen];
+                    }
                 } else {
                     @autoreleasepool {
                         BOOL isRef = NO;
@@ -1791,7 +1919,8 @@ static void ld_set_socket_buf_best_effort(int fd, int optname, const int *sizes,
                                                                outIsKeyframe:&isRef
                                                               outTimestampMs:&tsMs
                                                              outNeedKeyframe:&needKey];
-                        if (tile.length >= LD_DIRTY_TILE_HEADER_SIZE) {
+                        if (tile.length >= LD_DIRTY_TILE_HEADER_SIZE &&
+                            ld_replay_window_accept(hdr.frameId, &_hasUdpTileReplayMax, &_udpTileReplayMax, &_udpTileReplayMask)) {
                             [self handleDirtyTilePayloadBytes:(const uint8_t *)tile.bytes length:tile.length];
                         }
                     }

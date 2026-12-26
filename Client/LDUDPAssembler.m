@@ -75,10 +75,25 @@ static inline void slot_set_shard(LDUDPSlot *s, uint16_t idx) {
 }
 @property (nonatomic, assign, readwrite) uint32_t lastDeliveredFrameId;
 @property (nonatomic, assign, readwrite) uint32_t highestSeenFrameId;
+@property (nonatomic, assign) uint32_t minAcceptedFrameId;
+@property (nonatomic, assign) BOOL hasMinAcceptedFrameId;
 @property (nonatomic, assign, readwrite) uint64_t fecRecoveredPackets;
 @property (nonatomic, assign, readwrite) uint64_t droppedFrames;
 @property (nonatomic, assign) CFTimeInterval waitingSince;
 @end
+
+static inline BOOL ld_seq_gt(uint32_t a, uint32_t b) {
+    return (int32_t)(a - b) > 0;
+}
+
+static inline BOOL ld_seq_le(uint32_t a, uint32_t b) {
+    return (int32_t)(a - b) <= 0;
+}
+
+static inline uint32_t ld_seq_next(uint32_t a) {
+    uint32_t n = a + 1u;
+    return (n == 0u) ? 1u : n;
+}
 
 @implementation LDUDPAssembler
 
@@ -118,6 +133,8 @@ static inline void slot_set_shard(LDUDPSlot *s, uint16_t idx) {
     }
     self.lastDeliveredFrameId = 0;
     self.highestSeenFrameId = 0;
+    self.minAcceptedFrameId = 0;
+    self.hasMinAcceptedFrameId = NO;
     self.waitingForKeyframe = NO;
     self.waitingSince = 0;
 }
@@ -131,6 +148,13 @@ static inline void slot_set_shard(LDUDPSlot *s, uint16_t idx) {
     self.waitingForKeyframe = NO;
     self.waitingSince = 0;
     self.lastDeliveredFrameId = 0;
+    if (self.highestSeenFrameId != 0) {
+        self.minAcceptedFrameId = self.highestSeenFrameId;
+        self.hasMinAcceptedFrameId = YES;
+    } else {
+        self.minAcceptedFrameId = 0;
+        self.hasMinAcceptedFrameId = NO;
+    }
 }
 
 - (void)tryRecoverGroup:(uint16_t)groupIdx inSlot:(LDUDPSlot *)slot {
@@ -236,14 +260,14 @@ static inline void slot_set_shard(LDUDPSlot *s, uint16_t idx) {
 
     // Detach slab ownership to zero-copy NSData
     [self clearSlot:slot releaseSlab:NO];
-    for (int i = 0; i < LD_ASM_SLOT_COUNT; i++) {
-        if (_slots[i].inUse && _slots[i].frameId <= deliveredId) {
-            [self clearSlot:&_slots[i] releaseSlab:YES];
-        }
-    }
-
-    self.lastDeliveredFrameId = deliveredId;
     if (!self.independentFrames) {
+        for (int i = 0; i < LD_ASM_SLOT_COUNT; i++) {
+            if (_slots[i].inUse && ld_seq_le(_slots[i].frameId, deliveredId)) {
+                [self clearSlot:&_slots[i] releaseSlab:YES];
+            }
+        }
+        self.lastDeliveredFrameId = deliveredId;
+        self.hasMinAcceptedFrameId = NO;
         self.waitingForKeyframe = NO;
         self.waitingSince = 0;
     }
@@ -267,7 +291,7 @@ static inline void slot_set_shard(LDUDPSlot *s, uint16_t idx) {
     if (self.waitingForKeyframe || self.lastDeliveredFrameId == 0) {
         return nil;
     }
-    uint32_t targetId = self.lastDeliveredFrameId + 1;
+    uint32_t targetId = ld_seq_next(self.lastDeliveredFrameId);
     for (int i = 0; i < LD_ASM_SLOT_COUNT; i++) {
         if (_slots[i].inUse && _slots[i].completed && _slots[i].frameId == targetId) {
             return [self finalizeAndClearSlot:&_slots[i] outIsKeyframe:outIsKey outTimestampMs:outTsMs];
@@ -302,21 +326,21 @@ static inline CFTimeInterval ld_slot_max_age(const LDUDPSlot *s) {
         if ((now - _slots[i].createdAt) > maxAge) {
             uint32_t expiredId = _slots[i].frameId;
             BOOL wasCompleted = _slots[i].completed;
-            BOOL expiredPending = (!self.independentFrames && !wasCompleted && expiredId > self.lastDeliveredFrameId);
+            BOOL afterLast = (self.lastDeliveredFrameId == 0) || ld_seq_gt(expiredId, self.lastDeliveredFrameId);
+            BOOL expiredPending = (!self.independentFrames && afterLast);
             [self clearSlot:&_slots[i] releaseSlab:YES];
-            if (!wasCompleted) {
-                self.droppedFrames += 1;
-            }
+            self.droppedFrames += 1;
             if (expiredPending) {
                 self.waitingForKeyframe = YES;
                 self.waitingSince = now;
                 needKey = YES;
                 for (int j = 0; j < LD_ASM_SLOT_COUNT; j++) {
-                    if (_slots[j].inUse && _slots[j].completed && !_slots[j].isKey && _slots[j].frameId > expiredId) {
+                    if (_slots[j].inUse && _slots[j].completed && !_slots[j].isKey && ld_seq_gt(_slots[j].frameId, expiredId)) {
                         [self clearSlot:&_slots[j] releaseSlab:YES];
                     }
                 }
             }
+            (void)wasCompleted;
         } else if (_slots[i].isKey && !_slots[i].completed) {
             hasFreshInFlightKey = YES;
         }
@@ -338,7 +362,10 @@ static inline CFTimeInterval ld_slot_max_age(const LDUDPSlot *s) {
     if (outTsMs) *outTsMs = 0;
     if (outNeedKeyframe) *outNeedKeyframe = NO;
     if (!hdr || hdr->frameId == 0) return nil;
-    if (hdr->frameId <= self.lastDeliveredFrameId) return nil;
+    if (!self.independentFrames) {
+        if (self.lastDeliveredFrameId != 0 && ld_seq_le(hdr->frameId, self.lastDeliveredFrameId)) return nil;
+        if (self.hasMinAcceptedFrameId && ld_seq_le(hdr->frameId, self.minAcceptedFrameId)) return nil;
+    }
     if (hdr->payloadLen > LD_UDP_MAX_CHUNK) return nil;
     if (hdr->payloadLen > 0 && !payload) return nil;
 
@@ -352,16 +379,17 @@ static inline CFTimeInterval ld_slot_max_age(const LDUDPSlot *s) {
         return nil;
     }
 
-    if (hdr->frameId > self.highestSeenFrameId) {
+    if (self.highestSeenFrameId == 0 || ld_seq_gt(hdr->frameId, self.highestSeenFrameId)) {
         self.highestSeenFrameId = hdr->frameId;
     }
 
     LDUDPSlot *slot = NULL;
     int freeIdx = -1;
     int oldestIdx = 0;
-    uint32_t oldestId = UINT32_MAX;
+    uint32_t oldestId = 0;
+    BOOL hasOldest = NO;
     int oldestNonKeyIdx = -1;
-    uint32_t oldestNonKeyId = UINT32_MAX;
+    uint32_t oldestNonKeyId = 0;
 
     for (int i = 0; i < LD_ASM_SLOT_COUNT; i++) {
         if (!_slots[i].inUse) {
@@ -369,38 +397,40 @@ static inline CFTimeInterval ld_slot_max_age(const LDUDPSlot *s) {
             continue;
         }
         uint32_t seqWindow = (_slots[i].isKey || _slots[i].completed) ? 8u : 2u;
-        BOOL tooOldBySeq = (_slots[i].frameId + seqWindow < self.highestSeenFrameId);
+        int32_t seqAhead = (int32_t)(self.highestSeenFrameId - _slots[i].frameId);
+        BOOL tooOldBySeq = (seqAhead > (int32_t)seqWindow);
         CFTimeInterval maxAge = ld_slot_max_age(&_slots[i]);
         BOOL tooOldByTime = ((now - _slots[i].createdAt) > maxAge);
         if (tooOldBySeq || tooOldByTime) {
             uint32_t expiredId = _slots[i].frameId;
             BOOL wasCompleted = _slots[i].completed;
-            BOOL expiredPending = (!self.independentFrames && !wasCompleted && expiredId > self.lastDeliveredFrameId);
+            BOOL afterLast = (self.lastDeliveredFrameId == 0) || ld_seq_gt(expiredId, self.lastDeliveredFrameId);
+            BOOL expiredPending = (!self.independentFrames && afterLast);
             [self clearSlot:&_slots[i] releaseSlab:YES];
-            if (!wasCompleted) {
-                self.droppedFrames += 1;
-            }
+            self.droppedFrames += 1;
             if (expiredPending) {
                 self.waitingForKeyframe = YES;
                 self.waitingSince = now;
                 if (outNeedKeyframe) *outNeedKeyframe = YES;
                 for (int j = 0; j < LD_ASM_SLOT_COUNT; j++) {
-                    if (_slots[j].inUse && _slots[j].completed && !_slots[j].isKey && _slots[j].frameId > expiredId) {
+                    if (_slots[j].inUse && _slots[j].completed && !_slots[j].isKey && ld_seq_gt(_slots[j].frameId, expiredId)) {
                         [self clearSlot:&_slots[j] releaseSlab:YES];
                     }
                 }
             }
+            (void)wasCompleted;
             if (freeIdx < 0) freeIdx = i;
             continue;
         }
         if (_slots[i].frameId == hdr->frameId) {
             slot = &_slots[i];
         }
-        if (_slots[i].frameId < oldestId) {
+        if (!hasOldest || ld_seq_gt(oldestId, _slots[i].frameId)) {
             oldestId = _slots[i].frameId;
             oldestIdx = i;
+            hasOldest = YES;
         }
-        if (!_slots[i].isKey && _slots[i].frameId < oldestNonKeyId) {
+        if (!_slots[i].isKey && (oldestNonKeyIdx < 0 || ld_seq_gt(oldestNonKeyId, _slots[i].frameId))) {
             oldestNonKeyId = _slots[i].frameId;
             oldestNonKeyIdx = i;
         }
@@ -410,14 +440,13 @@ static inline CFTimeInterval ld_slot_max_age(const LDUDPSlot *s) {
         int useIdx = freeIdx;
         if (useIdx < 0) {
             int victimIdx = (oldestNonKeyIdx >= 0) ? oldestNonKeyIdx : oldestIdx;
-            if (!self.independentFrames && !_slots[victimIdx].completed && _slots[victimIdx].frameId > self.lastDeliveredFrameId) {
+            BOOL victimAfterLast = (self.lastDeliveredFrameId == 0) || ld_seq_gt(_slots[victimIdx].frameId, self.lastDeliveredFrameId);
+            if (!self.independentFrames && victimAfterLast) {
                 self.waitingForKeyframe = YES;
                 self.waitingSince = now;
                 if (outNeedKeyframe) *outNeedKeyframe = YES;
             }
-            if (!_slots[victimIdx].completed) {
-                self.droppedFrames += 1;
-            }
+            self.droppedFrames += 1;
             [self clearSlot:&_slots[victimIdx] releaseSlab:YES];
             useIdx = victimIdx;
         }
@@ -467,11 +496,14 @@ static inline CFTimeInterval ld_slot_max_age(const LDUDPSlot *s) {
         if (gLen == 0 || gLen > LD_UDP_FEC_GROUP || (gStart % LD_UDP_FEC_GROUP) != 0 || hdr->payloadLen == 0) {
             return nil;
         }
+        uint16_t groupIdx = gStart / LD_UDP_FEC_GROUP;
+        if (groupIdx >= LD_ASM_FEC_GROUPS || (uint32_t)gStart + (uint32_t)gLen > LD_UDP_MAX_CHUNKS) {
+            return nil;
+        }
         if (slot->dataCount == 0 && gLen < LD_UDP_FEC_GROUP) {
             slot->dataCount = (uint16_t)(gStart + gLen);
         }
-        uint16_t groupIdx = gStart / LD_UDP_FEC_GROUP;
-        if (groupIdx < LD_ASM_FEC_GROUPS && (slot->fecMask & (1ULL << groupIdx)) == 0) {
+        if ((slot->fecMask & (1ULL << groupIdx)) == 0) {
             if (!slot->fecBuf) {
                 slot->fecBuf = (uint8_t *)malloc((size_t)LD_ASM_FEC_GROUPS * LD_UDP_MAX_CHUNK);
                 if (!slot->fecBuf) return nil;
@@ -492,11 +524,11 @@ static inline CFTimeInterval ld_slot_max_age(const LDUDPSlot *s) {
         BOOL deliveredKey = slot->isKey;
 
         if (!self.independentFrames && !deliveredKey &&
-            (self.waitingForKeyframe || (self.lastDeliveredFrameId != 0 && deliveredId != self.lastDeliveredFrameId + 1))) {
+            (self.waitingForKeyframe || (self.lastDeliveredFrameId != 0 && deliveredId != ld_seq_next(self.lastDeliveredFrameId)))) {
             BOOL hasPendingEarlierFrame = NO;
             if (!self.waitingForKeyframe) {
                 for (int i = 0; i < LD_ASM_SLOT_COUNT; i++) {
-                    if (_slots[i].inUse && !_slots[i].completed && _slots[i].frameId < deliveredId) {
+                    if (_slots[i].inUse && !_slots[i].completed && ld_seq_gt(deliveredId, _slots[i].frameId)) {
                         hasPendingEarlierFrame = YES;
                         break;
                     }
@@ -508,7 +540,7 @@ static inline CFTimeInterval ld_slot_max_age(const LDUDPSlot *s) {
             }
             [self clearSlot:slot releaseSlab:YES];
             for (int i = 0; i < LD_ASM_SLOT_COUNT; i++) {
-                if (_slots[i].inUse && _slots[i].frameId <= deliveredId) {
+                if (_slots[i].inUse && ld_seq_le(_slots[i].frameId, deliveredId)) {
                     [self clearSlot:&_slots[i] releaseSlab:YES];
                 }
             }

@@ -214,6 +214,7 @@
 @property (nonatomic, assign) BOOL autoHevcFallbackSent;
 @property (nonatomic, strong, nullable) NSData *pendingVideoConfig;
 @property (nonatomic, strong) NSMutableArray<NSDictionary *> *pendingEarlyVideoFrames;
+@property (nonatomic, strong, nullable) NSDictionary *pendingCursorShape;
 @property (nonatomic, strong, nullable) id<NSObject> appNapActivity;
 @property (nonatomic, assign) BOOL pendingFullScreenTeardown;
 @property (nonatomic, assign) int heartbeatTicks;
@@ -228,6 +229,7 @@
 @property (nonatomic, assign) BOOL lastAudioOn;
 @property (nonatomic, assign) BOOL userInitiatedDisconnect;
 @property (nonatomic, assign) int reconnectAttempts;
+@property (nonatomic, assign) uint64_t reconnectGen;
 @property (nonatomic, assign) BOOL sessionWasEstablished;
 
 @end
@@ -281,7 +283,10 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
+    self.reconnectGen += 1;
     [self endAppNapActivity];
+    [self.videoView pauseStatsTimer];
+    [self.videoView teardownDecoder];
     [self.grabber stop];
     [self.clipboardSync stop];
     [self.audioPlayer stop];
@@ -423,15 +428,22 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
     self.network.onDisconnected = ^(NSString *reason) {
         __strong typeof(weakSelf) self = weakSelf;
         if (!self) return;
+        if (self.grabber.grabActive) {
+            [self.grabber setGrabEnabled:NO];
+        }
+        [self releaseRemoteModifiers];
         if (!self.userInitiatedDisconnect && self.sessionWasEstablished && self.reconnectAttempts < 6) {
             static const double kDelays[6] = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
             double delay = kDelays[self.reconnectAttempts];
             self.reconnectAttempts += 1;
             int attempt = self.reconnectAttempts;
+            self.reconnectGen += 1;
+            uint64_t scheduledGen = self.reconnectGen;
             LDLogInfo(@"Auto-reconnect scheduled (%d/6) in %.0fs reason=%@", attempt, delay, reason ?: @"none");
             [self showToast:[NSString stringWithFormat:@"网络波动，%.0f秒后自动重连 (%d/6)...", delay, attempt] duration:delay + 0.5];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                if (self.userInitiatedDisconnect) return;
+                if (self.userInitiatedDisconnect || self.reconnectGen != scheduledGen) return;
+                self.autoHevcFallbackSent = NO;
                 [self updateClientBackingResolution];
                 if (self.sessionCoolMode) {
                     self.network.requestedMaxCaptureWidth = 1920;
@@ -509,7 +521,18 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
     };
 
     self.network.onCursorShape = ^(uint32_t cid, uint16_t w, uint16_t h, uint16_t hx, uint16_t hy, BOOL vis, float sc, NSData *rgba) {
-        [weakSelf.videoView applyCursorId:cid width:w height:h hotX:hx hotY:hy visible:vis scale:sc rgbaData:rgba];
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+        if (self.videoView) {
+            [self.videoView applyCursorId:cid width:w height:h hotX:hx hotY:hy visible:vis scale:sc rgbaData:rgba];
+        } else {
+            NSMutableDictionary *entry = [@{
+                @"cid": @(cid), @"w": @(w), @"h": @(h), @"hx": @(hx), @"hy": @(hy),
+                @"vis": @(vis), @"sc": @(sc)
+            } mutableCopy];
+            if (rgba) entry[@"rgba"] = rgba;
+            self.pendingCursorShape = entry;
+        }
     };
 
     self.network.onDirtyTile = ^(uint16_t x, uint16_t y, uint16_t w, uint16_t h, BOOL isRef, NSData *bgra) {
@@ -568,6 +591,9 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
     self.grabber.onGrabStateChanged = ^(BOOL active, BOOL needsPerm) {
         __strong typeof(weakSelf) self = weakSelf;
         if (!self) return;
+        if (!active) {
+            [self releaseRemoteModifiers];
+        }
         [self refreshHudButtons];
         if (needsPerm) {
             [self showToast:@"请在 系统偏好设置 → 安全性与隐私 → 辅助功能 勾选 LanDeskClient 后再开启 ⌘⇥ 穿透" duration:5.0];
@@ -811,10 +837,24 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
     [ud setBool:trustOn forKey:kPrefTrustDevice];
     self.network.trustThisDevice = trustOn;
 
+    LDDiscoveredHost *selectedHost = nil;
+    if (manualIP.length == 0) {
+        NSInteger row = self.hostsTable.selectedRow;
+        if (row >= 0 && row < (NSInteger)self.discoveredHosts.count) {
+            selectedHost = self.discoveredHosts[row];
+        } else {
+            self.launcherStatus.textColor = NSColor.systemOrangeColor;
+            self.launcherStatus.stringValue = @"未发现局域网主机，请确认被控端 Mac 已运行 LanDeskHost，或直接输入局域网 IP。";
+            return;
+        }
+    }
+
+    self.sessionCoolMode = [ud boolForKey:kPrefCoolMode];
     self.sessionAudioMuted = !audioOn;
     self.userInitiatedDisconnect = NO;
     self.sessionWasEstablished = NO;
     self.reconnectAttempts = 0;
+    self.reconnectGen += 1;
     self.autoCoolAppliedForSW = NO;
     self.autoHevcFallbackSent = NO;
     self.remoteScreenLocked = NO;
@@ -842,19 +882,11 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
         return;
     }
 
-    NSInteger row = self.hostsTable.selectedRow;
-    if (row >= 0 && row < (NSInteger)self.discoveredHosts.count) {
-        LDDiscoveredHost *target = self.discoveredHosts[row];
-        self.lastEndpoint = target.endpoint;
-        self.connectBtn.enabled = NO;
-        self.launcherStatus.textColor = NSColor.systemBlueColor;
-        self.launcherStatus.stringValue = [NSString stringWithFormat:@"正在连接 %@ ...", target.name];
-        [self.network connectToEndpoint:target.endpoint pin:pin bitrateMbps:mbps fps:fps audioEnabled:audioOn];
-        return;
-    }
-
-    self.launcherStatus.textColor = NSColor.systemOrangeColor;
-    self.launcherStatus.stringValue = @"未发现局域网主机，请确认被控端 Mac 已运行 LanDeskHost，或直接输入局域网 IP。";
+    self.lastEndpoint = selectedHost.endpoint;
+    self.connectBtn.enabled = NO;
+    self.launcherStatus.textColor = NSColor.systemBlueColor;
+    self.launcherStatus.stringValue = [NSString stringWithFormat:@"正在连接 %@ ...", selectedHost.name];
+    [self.network connectToEndpoint:selectedHost.endpoint pin:pin bitrateMbps:mbps fps:fps audioEnabled:audioOn];
 }
 
 #pragma mark - Session Window & HUD
@@ -928,6 +960,19 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
     self.videoView.fillScreen = self.sessionFillScreen;
     self.videoView.cursorPlaneActive = self.sessionCursorPlane;
     self.videoView.hideLocalCursor = self.sessionCursorPlane ? NO : self.sessionRemoteCursor;
+    [self.videoView resumeStatsTimer];
+    if (self.pendingCursorShape) {
+        NSDictionary *cur = self.pendingCursorShape;
+        self.pendingCursorShape = nil;
+        [self.videoView applyCursorId:[cur[@"cid"] unsignedIntValue]
+                                width:[cur[@"w"] unsignedShortValue]
+                               height:[cur[@"h"] unsignedShortValue]
+                                 hotX:[cur[@"hx"] unsignedShortValue]
+                                 hotY:[cur[@"hy"] unsignedShortValue]
+                              visible:[cur[@"vis"] boolValue]
+                                scale:[cur[@"sc"] floatValue]
+                             rgbaData:cur[@"rgba"]];
+    }
     self.sessionWindow.title = [NSString stringWithFormat:@"LanDesk · %@", self.remoteHostName];
     [self.hudBitratePopup selectItemAtIndex:self.bitratePopup.indexOfSelectedItem];
     [self syncHudResPopupForWidth:remoteRes.width];
@@ -1024,6 +1069,7 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
         }
     };
     self.videoView.onMetalFallback = ^{
+        weakSelf.network.disableMetal = YES;
         [weakSelf.network sendControlJSON:@{@"cmd": @"setMetalCapable", @"enabled": @NO}];
         [weakSelf showToast:@"已自动切换兼容渲染模式 (CALayer)" duration:3.5];
     };
@@ -1033,6 +1079,7 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
         [self updateTelemetryText];
         if (!usingHardware && [self.videoView.activeCodecName isEqualToString:@"HEVC"] && !self.autoHevcFallbackSent) {
             self.autoHevcFallbackSent = YES;
+            self.network.disableHEVC = YES;
             [self.network sendControlJSON:@{@"cmd": @"setVideoCodec", @"codec": @"h264"}];
             [self showToast:@"当前 Mac 不支持 HEVC 硬解，已自动切换至 H.264 硬件解码" duration:4.0];
             return;
@@ -1290,7 +1337,9 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
 - (void)teardownSessionAndShowLauncherWithMessage:(NSString *)msg {
     [self endAppNapActivity];
     self.videoView.hideLocalCursor = NO;
+    [self.videoView pauseStatsTimer];
     [self.videoView clearDisplay];
+    self.pendingCursorShape = nil;
     @synchronized(self) {
         self.pendingVideoConfig = nil;
         [self.pendingEarlyVideoFrames removeAllObjects];
@@ -1642,6 +1691,7 @@ static NSString *const kPrefHudPillNormY = @"ld.client.hudPillNormY";
     self.userInitiatedDisconnect = YES;
     self.sessionWasEstablished = NO;
     self.reconnectAttempts = 0;
+    self.reconnectGen += 1;
     [self releaseRemoteModifiers];
     [self.network disconnect];
     [self teardownSessionAndShowLauncherWithMessage:@"已主动断开远程连接"];

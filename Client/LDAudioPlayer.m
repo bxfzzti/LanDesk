@@ -51,9 +51,27 @@ static OSStatus LDAACDecoderInputProc(AudioConverterRef conv,
 @property (nonatomic, strong, nullable) dispatch_source_t idleTimer;
 @property (nonatomic, assign) atomic_int queuedBuffers;
 @property (nonatomic, assign) atomic_uint engineGen;
+@property (nonatomic, assign) int consecutiveAacErrors;
 @end
 
 @implementation LDAudioPlayer
+
+- (void)setMuted:(BOOL)muted {
+    BOOL unmuting = (_muted && !muted);
+    _muted = muted;
+    if (unmuting) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(self.audioQueue, ^{
+            __strong typeof(weakSelf) self = weakSelf;
+            if (!self) return;
+            self.hasLastAacSeq = NO;
+            self.consecutiveAacErrors = 0;
+            if (self->_aacDecoder) {
+                AudioConverterReset(self->_aacDecoder);
+            }
+        });
+    }
+}
 
 - (instancetype)init {
     self = [super init];
@@ -72,7 +90,20 @@ static OSStatus LDAACDecoderInputProc(AudioConverterRef conv,
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
-    [self stop];
+    _enabled = NO;
+    if (_idleTimer) {
+        dispatch_source_cancel(_idleTimer);
+        _idleTimer = nil;
+    }
+    atomic_fetch_add(&_engineGen, 1);
+    @try {
+        [_playerNode stop];
+        [_engine stop];
+    } @catch (NSException *ex) {
+        // Ignore teardown exceptions
+    }
+    _playerNode = nil;
+    _engine = nil;
     if (_aacDecoder) {
         AudioConverterDispose(_aacDecoder);
         _aacDecoder = NULL;
@@ -80,18 +111,25 @@ static OSStatus LDAACDecoderInputProc(AudioConverterRef conv,
 }
 
 - (void)handleConfigChange:(NSNotification *)note {
-    if (self.engine && note.object == self.engine) {
-        dispatch_async(self.audioQueue, ^{
-            if (self.enabled) {
-                self.needsRestart = YES;
-            }
-        });
-    }
+    id obj = note.object;
+    if (!obj) return;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(self.audioQueue, ^{
+        __strong typeof(weakSelf) self = weakSelf;
+        if (self && self.engine && obj == self.engine && self.enabled) {
+            self.needsRestart = YES;
+        }
+    });
 }
 
 - (void)start {
+    __weak typeof(self) weakSelf = self;
     dispatch_async(self.audioQueue, ^{
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
         self.enabled = YES;
+        self.hasLastAacSeq = NO;
+        self.consecutiveAacErrors = 0;
         self.lastAudioAt = CACurrentMediaTime();
         [self ensureIdleTimerLocked];
     });
@@ -141,11 +179,17 @@ static OSStatus LDAACDecoderInputProc(AudioConverterRef conv,
 - (void)stop {
     dispatch_sync(self.audioQueue, ^{
         self.enabled = NO;
+        self.hasLastAacSeq = NO;
+        self.lastAacSeq = 0;
+        self.consecutiveAacErrors = 0;
         if (self.idleTimer) {
             dispatch_source_cancel(self.idleTimer);
             self.idleTimer = nil;
         }
         [self stopEngineLocked];
+        if (self->_aacDecoder) {
+            AudioConverterReset(self->_aacDecoder);
+        }
     });
 }
 
@@ -170,8 +214,10 @@ static OSStatus LDAACDecoderInputProc(AudioConverterRef conv,
         return;
     }
 
+    __weak typeof(self) weakOuter = self;
     dispatch_async(self.audioQueue, ^{
-        if (!self.enabled || self.muted) return;
+        __strong typeof(weakOuter) self = weakOuter;
+        if (!self || !self.enabled || self.muted) return;
         self.lastAudioAt = CACurrentMediaTime();
         if (self.needsRestart || !self.engine || !self.engine.isRunning || !self.playerNode) {
             [self startEngineLocked];
@@ -214,12 +260,17 @@ static OSStatus LDAACDecoderInputProc(AudioConverterRef conv,
 
 - (void)configureAACELDWithMagicCookie:(NSData *)cookie {
     NSData *cookieCopy = [cookie copy];
+    __weak typeof(self) weakSelf = self;
     dispatch_async(self.audioQueue, ^{
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+        self.hasLastAacSeq = NO;
+        self.consecutiveAacErrors = 0;
         if (self->_aacDecoder != NULL && cookieCopy && [self.aacCookie isEqualToData:cookieCopy]) {
+            AudioConverterReset(self->_aacDecoder);
             return;
         }
         self.aacCookie = cookieCopy;
-        self.hasLastAacSeq = NO;
         [self rebuildAACDecoderLocked];
     });
 }
@@ -267,8 +318,14 @@ static OSStatus LDAACDecoderInputProc(AudioConverterRef conv,
     AudioBufferList *abl = buf.mutableAudioBufferList;
     OSStatus st = AudioConverterFillComplexBuffer(_aacDecoder, LDAACDecoderInputProc, &ctx, &outFrames, abl, NULL);
     if (st != noErr || outFrames == 0) {
+        self.consecutiveAacErrors += 1;
+        if (self.consecutiveAacErrors >= 3 && _aacDecoder) {
+            AudioConverterReset(_aacDecoder);
+            self.consecutiveAacErrors = 0;
+        }
         return nil;
     }
+    self.consecutiveAacErrors = 0;
     buf.frameLength = outFrames;
     return buf;
 }
@@ -286,17 +343,22 @@ static OSStatus LDAACDecoderInputProc(AudioConverterRef conv,
     if (atomic_load(&_queuedBuffers) >= 8) {
         return;
     }
+    __weak typeof(self) weakOuter = self;
     dispatch_async(self.audioQueue, ^{
-        if (!self.enabled || self.muted) return;
-        if (self.hasLastAacSeq) {
+        __strong typeof(weakOuter) self = weakOuter;
+        if (!self || !self.enabled || self.muted) return;
+        CFTimeInterval now = CACurrentMediaTime();
+        BOOL idleGap = (self.lastAudioAt > 0 && (now - self.lastAudioAt) >= 1.0);
+        if (self.hasLastAacSeq && !idleGap) {
             int16_t delta = (int16_t)(seq - self.lastAacSeq);
-            if (delta <= 0) {
+            // Drop recent duplicates / small out-of-order reorders, but resync on large jumps (e.g. host reset)
+            if (delta <= 0 && delta > -4096) {
                 return;
             }
         }
         self.lastAacSeq = seq;
         self.hasLastAacSeq = YES;
-        self.lastAudioAt = CACurrentMediaTime();
+        self.lastAudioAt = now;
 
         AVAudioPCMBuffer *buf = [self decodeAACELDLocked:aacData];
         if (!buf) return;

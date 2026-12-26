@@ -466,7 +466,13 @@ final class ApprovalPanelController {
     private var completionHandler: ((HostServer.ApprovalDecision) -> Void)?
 
     func present(clientName: String, clientId: String, completion: @escaping (HostServer.ApprovalDecision) -> Void) {
-        dismissIfMatching(clientId: activeClientId)
+        if let oldCb = completionHandler {
+            completionHandler = nil
+            panel?.orderOut(nil)
+            panel = nil
+            activeClientId = ""
+            oldCb(.deny)
+        }
         activeClientId = clientId
         completionHandler = completion
 
@@ -515,13 +521,13 @@ final class ApprovalPanelController {
 
         let denyBtn = NSButton(title: "拒绝", target: self, action: #selector(onDeny))
         denyBtn.bezelStyle = .rounded
+        denyBtn.keyEquivalent = "\u{1b}"
 
         let onceBtn = NSButton(title: "允许一次", target: self, action: #selector(onAllowOnce))
         onceBtn.bezelStyle = .rounded
 
         let trustBtn = NSButton(title: "始终信任", target: self, action: #selector(onTrustAlways))
         trustBtn.bezelStyle = .rounded
-        trustBtn.keyEquivalent = "\r"
 
         btns.addArrangedSubview(NSView())
         btns.addArrangedSubview(denyBtn)
@@ -531,8 +537,7 @@ final class ApprovalPanelController {
         btns.widthAnchor.constraint(equalToConstant: 350).isActive = true
 
         panel = p
-        p.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        p.orderFrontRegardless()
     }
 
     func dismissIfMatching(clientId: String) {

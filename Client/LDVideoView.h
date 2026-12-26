@@ -42,6 +42,9 @@ NS_ASSUME_NONNULL_BEGIN
              rgbaData:(nullable NSData *)rgbaData;
 - (void)flushDecoder;
 - (void)invalidateDecoderForRecovery;
+- (void)teardownDecoder;
+- (void)pauseStatsTimer;
+- (void)resumeStatsTimer;
 - (void)clearDisplay;
 - (void)syncModifiersFromGrabber:(uint64_t)mods;
 - (void)resetModifierState;

@@ -26,6 +26,15 @@ final class VideoEncoder {
     private var lastTimestampMs: UInt32 = 0
     private var lastForcedIdrAtNs: UInt64 = 0
     private var consecutiveEncodeErrors = 0
+    private var sessionGeneration: UInt64 = 1
+    private let genLock = NSLock()
+
+    private func currentGeneration() -> UInt64 {
+        genLock.lock()
+        let g = sessionGeneration
+        genLock.unlock()
+        return g
+    }
 
     var onConfig: ((Data) -> Void)?
     var onFrame: ((Data, Bool, UInt32) -> Void)?
@@ -69,6 +78,7 @@ final class VideoEncoder {
                 let nowNs = DispatchTime.now().uptimeNanoseconds
                 let elapsed = nowNs >= self.lastForcedIdrAtNs ? (nowNs - self.lastForcedIdrAtNs) : 100_000_000
                 guard elapsed >= 100_000_000 else {
+                    self.forceNextKeyframe = true
                     return
                 }
                 self.lastForcedIdrAtNs = nowNs
@@ -141,7 +151,8 @@ final class VideoEncoder {
             frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
         }
 
-        let ctx = Unmanaged.passRetained(FrameContext(encoder: self, tsMs: timestampMs)).toOpaque()
+        let gen = currentGeneration()
+        let ctx = Unmanaged.passRetained(FrameContext(encoder: self, tsMs: timestampMs, generation: gen)).toOpaque()
         let status = VTCompressionSessionEncodeFrame(
             sess,
             imageBuffer: pixelBuffer,
@@ -170,7 +181,11 @@ final class VideoEncoder {
     }
 
     private func invalidateLocked() {
+        genLock.lock()
+        sessionGeneration &+= 1
+        genLock.unlock()
         if let s = session {
+            VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: .invalid)
             VTCompressionSessionInvalidate(s)
             session = nil
         }
@@ -193,12 +208,13 @@ final class VideoEncoder {
             guard let refcon = sourceFrameRefcon else { return }
             let frameCtx = Unmanaged<FrameContext>.fromOpaque(refcon).takeRetainedValue()
             guard let enc = frameCtx.encoder else { return }
+            guard frameCtx.generation == enc.currentGeneration() else { return }
             guard status == noErr, let sbuf = sampleBuffer else {
                 HostLog.error("VideoEncoder output error status=\(status) ts=\(frameCtx.tsMs)")
                 enc.noteAsyncEncodeError()
                 return
             }
-            enc.handleEncodedSample(sbuf, tsMs: frameCtx.tsMs)
+            enc.handleEncodedSample(sbuf, tsMs: frameCtx.tsMs, generation: frameCtx.generation)
         }
 
         let cmCodec: CMVideoCodecType = (codecMode == .hevc) ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
@@ -253,15 +269,17 @@ final class VideoEncoder {
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_DataRateLimits, value: [maxBytesPerSec, 1.0] as CFArray)
     }
 
-    private func handleEncodedSample(_ sampleBuffer: CMSampleBuffer, tsMs: UInt32) {
+    private func handleEncodedSample(_ sampleBuffer: CMSampleBuffer, tsMs: UInt32, generation: UInt64) {
+        guard generation == currentGeneration() else { return }
         let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]]
         let notSync = (attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
         let isKeyframe = !notSync
 
         if isKeyframe, let fmt = CMSampleBufferGetFormatDescription(sampleBuffer),
-           let cfg = Self.extractParameterSets(fmt, codec: codecMode) {
+           let cfg = Self.extractParameterSets(fmt) {
             configLock.lock()
-            let shouldEmit = (cfg != lastConfigData)
+            let stillCurrent = (generation == currentGeneration())
+            let shouldEmit = stillCurrent && (cfg != lastConfigData)
             if shouldEmit {
                 lastConfigData = cfg
             }
@@ -292,8 +310,9 @@ final class VideoEncoder {
         onFrame?(data, isKeyframe, tsMs)
     }
 
-    private static func extractParameterSets(_ fmt: CMFormatDescription, codec: VideoCodecMode) -> Data? {
-        if codec == .hevc {
+    private static func extractParameterSets(_ fmt: CMFormatDescription) -> Data? {
+        let subType = CMFormatDescriptionGetMediaSubType(fmt)
+        if subType == kCMVideoCodecType_HEVC {
             var vpsPtr: UnsafePointer<UInt8>?
             var vpsSize: Int = 0
             var count: Int = 0
@@ -359,9 +378,11 @@ final class VideoEncoder {
     private final class FrameContext {
         weak var encoder: VideoEncoder?
         let tsMs: UInt32
-        init(encoder: VideoEncoder, tsMs: UInt32) {
+        let generation: UInt64
+        init(encoder: VideoEncoder, tsMs: UInt32, generation: UInt64) {
             self.encoder = encoder
             self.tsMs = tsMs
+            self.generation = generation
         }
     }
 }

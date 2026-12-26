@@ -75,6 +75,17 @@ final class AudioEncoder {
         HostLog.info("AudioEncoder AAC-ELD 64kbps initialized (cookie=\(self.magicCookie.count)B)")
     }
 
+    /// Clears buffered PCM and encoder state after silence without resetting `seq`
+    /// so clients never reject resumed audio packets as stale sequence numbers.
+    func flushForSilence() {
+        queue.async { [weak self] in
+            self?.pcmAccum.removeAll(keepingCapacity: true)
+            if let c = self?.converter {
+                AudioConverterReset(c)
+            }
+        }
+    }
+
     func reset() {
         queue.async { [weak self] in
             self?.pcmAccum.removeAll(keepingCapacity: true)

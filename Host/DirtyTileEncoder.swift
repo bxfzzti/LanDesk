@@ -148,6 +148,12 @@ final class DirtyTileEncoder {
         let nowNs = DispatchTime.now().uptimeNanoseconds
         let cooldownNs = UInt64(max(0.0, minCooldownSec) * 1_000_000_000.0)
         if cooldownNs > 0 && lastRefinementAtNs > 0 && nowNs >= lastRefinementAtNs && (nowNs - lastRefinementAtNs) < cooldownNs {
+            let remainMs = max(20, Int((cooldownNs - (nowNs - lastRefinementAtNs)) / 1_000_000) + 10)
+            let work = DispatchWorkItem { [weak self] in
+                self?.triggerRefinement(generation: gen)
+            }
+            self.refinementWork = work
+            self.tileQueue.asyncAfter(deadline: .now() + .milliseconds(remainMs), execute: work)
             return
         }
 
@@ -160,12 +166,12 @@ final class DirtyTileEncoder {
         }
 
         guard let fetcher = requestOneShotBGRA else { return }
-        accumulatedDirtyRect = .null
-        lastRefinementAtNs = nowNs
         fetcher { [weak self] optPb in
             guard let self = self, let pb = optPb else { return }
             self.tileQueue.async { [weak self] in
                 guard let self = self, self.generation == gen else { return }
+                self.accumulatedDirtyRect = .null
+                self.lastRefinementAtNs = DispatchTime.now().uptimeNanoseconds
                 self.emitRefinementTiles(pixelBuffer: pb, rect: dirtySnapshot)
             }
         }

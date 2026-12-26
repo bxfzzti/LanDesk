@@ -3,15 +3,29 @@ import CryptoKit
 
 final class ClipboardManager {
     private var timer: Timer?
-    private var lastChangeCount: Int = NSPasteboard.general.changeCount
+    private var lastChangeCount: Int = 0
     private var lastDigestHex: String = ""
-    var enabled: Bool = true
+    private var _enabled: Bool = true
+    var enabled: Bool {
+        get {
+            if Thread.isMainThread { return _enabled }
+            return DispatchQueue.main.sync { _enabled }
+        }
+        set {
+            DispatchQueue.main.async { [weak self] in
+                self?._enabled = newValue
+            }
+        }
+    }
+    var shouldPoll: (() -> Bool)?
     var onLocalChange: ((UInt8, Data) -> Void)?
 
     func start() {
-        stop()
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
+            self.timer?.invalidate()
+            self.timer = nil
+            self.lastDigestHex = ""
             self.lastChangeCount = NSPasteboard.general.changeCount
             self.timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak mgr = self] _ in
                 mgr?.poll()
@@ -19,31 +33,48 @@ final class ClipboardManager {
         }
     }
 
+    func resetForNewSession() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.lastDigestHex = ""
+            self.lastChangeCount = NSPasteboard.general.changeCount
+        }
+    }
+
     func stop() {
-        timer?.invalidate()
-        timer = nil
+        DispatchQueue.main.async { [weak self] in
+            self?.timer?.invalidate()
+            self?.timer = nil
+        }
     }
 
     func applyRemote(kind: UInt8, content: Data) {
-        guard enabled, !content.isEmpty else { return }
+        guard !content.isEmpty else { return }
         let digest = Self.sha256Hex(content, kind: kind)
-        guard digest != lastDigestHex else { return }
 
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self._enabled else { return }
+            guard digest != self.lastDigestHex else { return }
+
             let pb = NSPasteboard.general
-            self.lastDigestHex = digest
-            pb.clearContents()
-            if kind == UInt8(LDClipboardText.rawValue), let str = String(data: content, encoding: .utf8) {
+            if kind == UInt8(LDClipboardText.rawValue) {
+                guard let str = String(data: content, encoding: .utf8) else { return }
+                self.lastDigestHex = digest
+                pb.clearContents()
                 pb.setString(str, forType: .string)
+                self.lastChangeCount = pb.changeCount
             } else if kind == UInt8(LDClipboardPNG.rawValue) {
+                self.lastDigestHex = digest
+                pb.clearContents()
                 pb.setData(content, forType: .png)
+                self.lastChangeCount = pb.changeCount
             }
-            self.lastChangeCount = pb.changeCount
         }
     }
 
     private func poll() {
-        guard enabled else { return }
+        guard _enabled else { return }
+        if let canPoll = shouldPoll, !canPoll() { return }
         let pb = NSPasteboard.general
         let cc = pb.changeCount
         guard cc != lastChangeCount else { return }
@@ -66,7 +97,12 @@ final class ClipboardManager {
                 lastDigestHex = digest
                 onLocalChange?(kind, png)
             }
+            return
         }
+
+        // Unsupported pasteboard change (e.g. Finder file / TIFF): clear lastDigestHex
+        // so copying the previous text again syncs properly.
+        lastDigestHex = ""
     }
 
     private static func sha256Hex(_ data: Data, kind: UInt8) -> String {
